@@ -38,7 +38,7 @@ import {
   computeFrameLuminanceAndDelta,
   updateEatingStreak,
 } from '../js/monitorEngine.js';
-import { selectClipsToPrune } from '../js/mediaArchive.js';
+import { selectClipsToPrune, selectRecordsToDelete } from '../js/mediaArchive.js';
 import { AlertSystem } from '../js/alertSystem.js';
 
 function makeValidApiResponse({
@@ -199,6 +199,9 @@ test('mediaArchive: selectClipsToPrune strips oldest non-incidents first and pro
   assert.deepEqual(selectClipsToPrune(entries, 2500), []);
   // Very tight cap (400 bytes) -> strips all non-incidents first (c1, c3, c4), then incident c2
   assert.deepEqual(selectClipsToPrune(entries, 400), ['c1', 'c3', 'c4', 'c2']);
+  // Record count cap = 2 -> must delete oldest non-incidents c1 and c3, preserving incident c2 and newest c4
+  assert.deepEqual(selectRecordsToDelete(entries, 2), ['c1', 'c3']);
+  assert.deepEqual(selectRecordsToDelete(entries, 10), []);
 });
 
 test('decisionsApi: multi-block request, 8-question forensic validation, and modality token breakdown', () => {

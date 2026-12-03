@@ -14,7 +14,7 @@ const DB_NAME = 'danjiki_dojo_archive_v1';
 const DB_VERSION = 1;
 const STORE_CLIPS = 'clips';
 const STORE_DAILY = 'daily_tokens';
-const MAX_CLIP_RECORDS = 500;
+const MAX_CLIP_RECORDS = 2000;
 
 function reqToPromise(req) {
   return new Promise((resolve, reject) => {
@@ -29,6 +29,24 @@ function txDone(tx) {
     tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction failed'));
     tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
   });
+}
+
+/**
+ * Pure helper selecting which clip IDs should be deleted when total stored records
+ * exceed `maxRecords`. Deletes oldest non-incident records first to protect incidents.
+ */
+export function selectRecordsToDelete(entries, maxRecords = MAX_CLIP_RECORDS) {
+  if (!Array.isArray(entries) || maxRecords <= 0 || entries.length <= maxRecords) return [];
+  const excess = entries.length - maxRecords;
+  return [...entries]
+    .sort((a, b) => {
+      const aInc = a.isIncident ? 1 : 0;
+      const bInc = b.isIncident ? 1 : 0;
+      if (aInc !== bInc) return aInc - bInc;
+      return (a.timestamp || 0) - (b.timestamp || 0);
+    })
+    .slice(0, excess)
+    .map((e) => e.id);
 }
 
 /**
@@ -158,8 +176,8 @@ export class MediaArchive {
     try {
       await writeOnce();
     } catch {
-      // Likely QuotaExceededError: aggressively prune down to 50% of cap and retry once
-      await this.pruneToCap(Math.max(10, Math.floor(capMb * 0.5)) * 1024 * 1024);
+      // Likely QuotaExceededError: free half of actual stored bytes (or half of capMb, whichever is smaller) and retry once
+      await this.pruneToCap(Math.max(10, Math.floor(capMb * 0.5)) * 1024 * 1024, { halveActualBytes: true });
       try {
         await writeOnce();
       } catch {
@@ -200,7 +218,7 @@ export class MediaArchive {
     }
   }
 
-  async pruneToCap(capBytes) {
+  async pruneToCap(capBytes, { halveActualBytes = false } = {}) {
     const db = await this.open();
     if (!db) return;
 
@@ -209,20 +227,26 @@ export class MediaArchive {
       const store = tx.objectStore(STORE_CLIPS);
       const all = await reqToPromise(store.getAll());
 
-      // 1. Cap total metadata records
-      if (all.length > MAX_CLIP_RECORDS) {
-        const oldest = [...all]
-          .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
-          .slice(0, all.length - MAX_CLIP_RECORDS);
-        for (const row of oldest) {
-          store.delete(row.id);
-        }
+      // 1. Cap total metadata records (deleting oldest non-incidents first, protecting incidents)
+      const deleteIds = selectRecordsToDelete(all, MAX_CLIP_RECORDS);
+      const deletedSet = new Set(deleteIds);
+      for (const id of deleteIds) {
+        store.delete(id);
       }
 
+      const remaining = deleteIds.length > 0 ? all.filter((r) => !deletedSet.has(r.id)) : all;
+
       // 2. Cap total stored media blob bytes while retaining token/probability metadata
-      const stripIds = selectClipsToPrune(all, capBytes);
+      let targetCap = capBytes;
+      if (halveActualBytes) {
+        const currentBytes = remaining.reduce((sum, r) => sum + Math.max(0, Number(r.sizeBytes) || 0), 0);
+        if (currentBytes > 0) {
+          targetCap = Math.min(capBytes, Math.max(1, Math.floor(currentBytes * 0.5)));
+        }
+      }
+      const stripIds = selectClipsToPrune(remaining, targetCap);
       if (stripIds.length > 0) {
-        const byId = new Map(all.map((r) => [r.id, r]));
+        const byId = new Map(remaining.map((r) => [r.id, r]));
         for (const id of stripIds) {
           const rec = byId.get(id);
           if (rec) {
