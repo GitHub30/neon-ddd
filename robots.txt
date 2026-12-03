@@ -1,0 +1,28 @@
+# Digital Danjiki Dojo (デジタル断食道場) — Crawler & AI Discovery Policy
+User-agent: *
+Allow: /
+
+# Explicitly welcome AI search, answer engines, and LLM agents (AIO / AEO / GEO / LLMO)
+User-agent: Googlebot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+User-agent: GPTBot
+Allow: /
+
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Applebot-Extended
+Allow: /
+
+Sitemap: https://github30.github.io/neon-ddd/sitemap.xml
+# LLMO Reference: https://github30.github.io/neon-ddd/llms.txt

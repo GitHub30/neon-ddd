@@ -1,0 +1,50 @@
+{
+  "id": "./",
+  "name": "デジタル断食道場 | Digital Danjiki Dojo",
+  "short_name": "断食道場",
+  "description": "Gemini Decision 1 で6秒ごとに動画を撮影し、食事と在席を同時判定するAI断食ガードPWA。無料枠 10K RPD / 50K TPM を最大限活用。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#f6f4ee",
+  "theme_color": "#1b5a40",
+  "lang": "ja",
+  "dir": "ltr",
+  "categories": ["health", "lifestyle", "utilities"],
+  "icons": [
+    {
+      "src": "./assets/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./assets/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./assets/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "断食ガード開始 / Start Guard",
+      "short_name": "Start Guard",
+      "url": "./#dojo-guard",
+      "icons": [{ "src": "./assets/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "クォータ確認 / Quota Monitor",
+      "short_name": "Quota",
+      "url": "./#quota-section",
+      "icons": [{ "src": "./assets/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

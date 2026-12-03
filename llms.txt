@@ -1,0 +1,23 @@
+# デジタル断食道場 (Digital Danjiki Dojo)
+
+> Browser-native Progressive Web App (PWA) for intermittent fasting accountability powered by Google's Gemini Decision 1 (`gemini-decision-1`) via the Gemini Decisions API (`POST /v1beta/decisions`).
+
+## Overview
+
+Digital Danjiki Dojo records short 6-second silent video clips from the user's webcam and evaluates eating activity and human presence simultaneously in a single forward pass with zero output tokens. It is engineered specifically to maximize Gemini Decision 1's Free Tier rate limits (**10,000 requests/day**, **50,000 tokens/minute**, **200 requests/minute**) across a full waking day.
+
+## Key Capabilities
+
+- **6-Second Video Eating Guard**: Captures 6-second video clips (`video/webm` or `video/mp4`, with JPEG storyboard fallback) every 6 seconds while a person is present.
+- **Single-Pass Multi-Question Classification**: Sends 4 independent typed questions (`person_present`, `is_eating`, `activity_state`, `eating_intensity`) against one shared video input in a single API call (`total_output_tokens = 0`).
+- **False-Positive Protection**: Combines calibrated probability thresholds, a 4-level eating intensity rubric, optional water/tea hydration exclusion, and configurable consecutive-hit streak confirmation (default: 2 consecutive 6-second clips = 12 seconds) before triggering notifications and dojo chime alerts.
+- **Adaptive Presence & Sleep Backoff**: Simultaneously detects absence (`person_present`) and sleep/darkness (`sleeping_or_drowsy`), progressively backing off intervals (`6s → 15s → 30s → 60s → 120s`) with compact 2-second low-resolution probes plus zero-token local pixel-motion wake-up.
+- **Free-Tier Quota Maximizer (10K RPD / 50K TPM)**: Tracks exact server-reported input tokens in a 60-second rolling TPM window and Pacific Time daily RPD counter; uses high visual resolution (~2,000 tokens/clip ≈ 20K TPM at 6s cadence) when headroom permits and dynamically downshifts to low resolution (~780 tokens/clip) to prevent HTTP 429 errors.
+- **Privacy & BYOK Architecture**: 100% static client-side PWA hosted on GitHub Pages. The user supplies their own Google AI Studio API key (`x-goog-api-key`), stored locally in `localStorage` or `sessionStorage`, calling `generativelanguage.googleapis.com` directly with no third-party relay server.
+- **Multilingual & Accessible**: Full UI and alerts in Japanese (`ja`), English (`en`), Simplified Chinese (`zh`), Korean (`ko`), and Vietnamese (`vi`), with Light/Dark/System themes.
+
+## Resources
+
+- [Live Application](https://github30.github.io/neon-ddd/): Interactive Digital Danjiki Dojo PWA
+- [Full Technical Specification](https://github30.github.io/neon-ddd/llms-full.txt): Detailed API contract, token budget calculations, state machine, and privacy notes
+- [Source Repository](https://github.com/GitHub30/neon-ddd): Open-source HTML/CSS/ES-Module codebase

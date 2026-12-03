@@ -1,0 +1,49 @@
+# デジタル断食道場 (Digital Danjiki Dojo) — Full Technical Reference
+
+Canonical URL: https://github30.github.io/neon-ddd/
+Repository: https://github.com/GitHub30/neon-ddd
+Model: `gemini-decision-1`
+Endpoint: `POST https://generativelanguage.googleapis.com/v1beta/decisions`
+
+## 1. Problem & Purpose
+
+Intermittent fasting practitioners often break fasts unconsciously through mindless snacking while working at a desk. Digital Danjiki Dojo acts as a calm, always-on visual accountability partner ("Digital Dojo") that watches via local webcam every 6 seconds and gently alerts the user when sustained solid-food eating is detected, without requiring any backend server or subscription fee.
+
+## 2. Gemini Decision 1 Integration
+
+Unlike generative LLMs that decode JSON text token-by-token, `gemini-decision-1` evaluates closed-ended questions in a single prefill pass with strictly `0` output tokens and returns mathematically calibrated probabilities (`0.01–0.99` for `noul` yes/no, probability distributions summing to `1.0` for `choice` and `score`).
+
+Each video clip is sent once alongside four parallel independent questions:
+1. `person_present` (`noul`): Whether a human face, head, torso, or hands are visibly present.
+2. `is_eating` (`noul`): Whether a person is actively biting, chewing, or bringing solid food to their mouth (explicitly excluding plain water/tea, talking, yawning, or touching face).
+3. `activity_state` (`choice`): One of `awake_fasting`, `drinking_beverage`, `eating_food`, `no_person`, `sleeping_or_drowsy`.
+4. `eating_intensity` (`score`, 0–3): Ordered 4-level rubric from `0` (no food/eating motion) to `3` (unmistakable solid food consumption).
+
+## 3. Free-Tier Quota Optimization Math (10,000 RPD / 50,000 TPM / 200 RPM)
+
+- **Daily Request Budget (10,000 RPD)**:
+  - 24 hours at 6-second cadence would require 14,400 requests/day, exceeding 10,000 RPD.
+  - 16 waking hours at 6-second cadence requires 9,600 requests/day.
+  - During 8 hours of sleep or absence, progressive backoff (`6s → 15s → 30s → 60s → 120s`) reduces requests to ~240–300 total, fitting an entire waking day inside the 10,000 RPD free quota.
+  - Daily usage resets automatically at 00:00 Pacific Time (`America/Los_Angeles`), matching Google AI Studio's quota cycle.
+- **Token-Per-Minute Budget (50,000 TPM)**:
+  - Audio capture is disabled (`audio: false`) for privacy and token efficiency.
+  - Empirically measured silent 6-second video + 4 questions:
+    - `low` resolution: ~378 image tokens + ~30 audio-header tokens + ~372 question tokens ≈ **~780 tokens/request** (~7,800 TPM at 10 req/min).
+    - `high` resolution: ~1,596 image tokens + ~30 audio-header tokens + ~374 question tokens ≈ **~2,000 tokens/request** (~20,000 TPM at 10 req/min ≈ 40% of 50,000 TPM).
+    - Away/sleep 2-second `low` probe: ~126 image tokens + ~10 audio-header tokens + ~364 question tokens ≈ **~500 tokens/request**.
+  - In `Auto` mode, the app utilizes `high` resolution while active and rolling 60-second TPM is below 72% (36,000 TPM) to maximize visual accuracy on subtle snacking, automatically downshifting to `low` under high load to avoid HTTP 429 rate-limit errors.
+
+## 4. False-Positive Mitigation
+
+- **Hydration Filter**: When enabled (default), `drinking_beverage` classifications are logged as Hydration OK rather than breaking a fast unless solid-food probability is overwhelmingly high (`>= 0.85`).
+- **Consecutive Hit Streak**: Default requires 2 consecutive 6-second clips (`12s`) of positive eating detections before firing notifications, chime audio, and vibration. Configurable between 1, 2, and 3 consecutive clips.
+- **Strict Response Validation**: Every API response is checked for matching question keys, finite probability bounds (`0.01–0.99`), valid distributions, and `total_output_tokens === 0` before taking action.
+- **Zero-Token Local Motion Wake-Up**: During away/sleep backoff, a 64×48 grayscale canvas checks frame luminance delta locally at 0 API cost to wake immediately when a person returns in bright conditions while remaining asleep in dark bedrooms.
+
+## 5. Privacy, Security & Multilingual Support
+
+- Bring-Your-Own-Key (BYOK): API keys are transmitted exclusively in the `x-goog-api-key` HTTP header to `https://generativelanguage.googleapis.com/v1beta/decisions`. Never placed in URL query strings, never cached by the Service Worker, and never sent to third-party servers.
+- Note on Google Free Tier: Per Google AI Studio terms, requests on the free tier may be used by Google to improve products; users requiring zero data retention should use a Google AI Studio paid-tier key.
+- Supported languages: Japanese (`ja`), English (`en`), Simplified Chinese (`zh`), Korean (`ko`), Vietnamese (`vi`).
+- Disclaimer: Digital Danjiki Dojo is a self-discipline wellness tool and does not provide medical advice.
