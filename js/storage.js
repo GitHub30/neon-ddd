@@ -61,8 +61,7 @@ const VALID_TIERS = new Set(['max_keyframes', 'high_keyframe', 'high_video', 'ec
 
 let cachedLocalStorage;
 let cachedSessionStorage;
-let cachedPtFormatter = null;
-let cachedPtClockFormatter = null;
+let cachedPtPartsFormatter = null;
 
 function getSafeStorage(kind = 'local') {
   if (kind === 'session' && cachedSessionStorage !== undefined) return cachedSessionStorage;
@@ -118,20 +117,33 @@ function safeWriteJson(store, key, value) {
   return safeSetItem(store, key, JSON.stringify(value));
 }
 
+function getPacificParts(date = new Date()) {
+  if (!cachedPtPartsFormatter) {
+    cachedPtPartsFormatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'America/Los_Angeles',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+  }
+  const out = {};
+  for (const p of cachedPtPartsFormatter.formatToParts(date)) {
+    if (p.type !== 'literal') out[p.type] = p.value;
+  }
+  return out;
+}
+
 /**
  * Google AI Studio free-tier RPD quotas reset at midnight Pacific Time.
  */
 export function getPacificDateKey(date = new Date()) {
   try {
-    if (!cachedPtFormatter) {
-      cachedPtFormatter = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'America/Los_Angeles',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      });
-    }
-    return cachedPtFormatter.format(date);
+    const p = getPacificParts(date);
+    return `${p.year}-${p.month}-${p.day}`;
   } catch {
     return date.toISOString().slice(0, 10);
   }
@@ -142,20 +154,8 @@ export function getPacificDateKey(date = new Date()) {
  */
 export function getSecondsUntilPacificMidnight(date = new Date()) {
   try {
-    if (!cachedPtClockFormatter) {
-      cachedPtClockFormatter = new Intl.DateTimeFormat('en-GB', {
-        timeZone: 'America/Los_Angeles',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hourCycle: 'h23',
-      });
-    }
-    const parts = cachedPtClockFormatter.formatToParts(date);
-    const h = Number(parts.find((p) => p.type === 'hour')?.value || 0);
-    const m = Number(parts.find((p) => p.type === 'minute')?.value || 0);
-    const s = Number(parts.find((p) => p.type === 'second')?.value || 0);
-    const elapsedSec = h * 3600 + m * 60 + s;
+    const p = getPacificParts(date);
+    const elapsedSec = Number(p.hour || 0) * 3600 + Number(p.minute || 0) * 60 + Number(p.second || 0);
     return Math.max(60, 86400 - elapsedSec);
   } catch {
     const elapsedUtc = date.getUTCHours() * 3600 + date.getUTCMinutes() * 60 + date.getUTCSeconds();

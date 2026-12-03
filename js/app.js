@@ -94,8 +94,20 @@ function t(key, vars) {
   return translate(state.lang, key, vars);
 }
 
+const numFormatterCache = new Map();
+
 function activeLocale() {
   return LANG_LOCALES[state.lang] || 'ja-JP';
+}
+
+function getNumberFormatter() {
+  const loc = activeLocale();
+  let fmt = numFormatterCache.get(loc);
+  if (!fmt) {
+    fmt = new Intl.NumberFormat(loc);
+    numFormatterCache.set(loc, fmt);
+  }
+  return fmt;
 }
 
 function formatDuration(ms) {
@@ -837,7 +849,7 @@ function renderQuota() {
     surplusTurboEnabled: state.settings.surplusTurboEnabled,
     rpdConservationEnabled: state.settings.rpdConservationEnabled,
   });
-  const numFmt = new Intl.NumberFormat(activeLocale());
+  const numFmt = getNumberFormatter();
 
   const rpdVal = $('quota-rpd-val');
   const tpmVal = $('quota-tpm-val');
@@ -921,7 +933,7 @@ function renderClipPlayerMeta(clip) {
   const metaEl = $('player-meta');
   if (!metaEl || !clip) return;
   metaEl.replaceChildren();
-  const numFmt = new Intl.NumberFormat(activeLocale());
+  const numFmt = getNumberFormatter();
   const tok = clip.tokens || { totalInput: clip.tokens || 0, text: 0, image: 0, audio: 0 };
   const m = clip.metrics || {};
 
@@ -1109,7 +1121,7 @@ async function refreshArchiveSummary({ skipIfEmpty = false } = {}) {
 }
 
 function renderArchive() {
-  const numFmt = new Intl.NumberFormat(activeLocale());
+  const numFmt = getNumberFormatter();
   const summaryEl = $('archive-summary-text');
   if (summaryEl) {
     const mb = (state.archiveStats.totalMediaBytes / (1024 * 1024)).toFixed(1);
@@ -1924,26 +1936,30 @@ async function init() {
   }
 
   applyTheme(loadTheme());
-  hydrateSettingsForm();
 
-  // Bind events BEFORE any async work so the UI is interactive immediately
+  // Bind events BEFORE any async/secondary hydration so UI is interactive immediately
   bindEvents();
 
   const initialLang = detectInitialLang(loadLang());
   if (initialLang === 'ja') {
     updateApiKeyUi();
     updateNotificationButton();
-    renderGuardStatus();
-    renderTimer(true);
-    // Hydrate below-the-fold quota/logs/IndexedDB archive when main thread is idle (zero mobile TBT impact)
-    scheduleIdle(() => {
-      renderQuota();
-      if (state.logs.length > 0 || state.incidents.length > 0) {
-        renderLogs();
-      }
-      refreshArchiveSummary({ skipIfEmpty: true }).catch(() => {});
-    });
+    setTimeout(() => {
+      hydrateSettingsForm();
+      renderGuardStatus();
+      renderTimer(true);
+      scheduleIdle(() => {
+        renderQuota();
+        if (state.logs.length > 0 || state.incidents.length > 0) {
+          renderLogs();
+        }
+        scheduleIdle(() => {
+          refreshArchiveSummary({ skipIfEmpty: true }).catch(() => {});
+        });
+      });
+    }, 0);
   } else {
+    hydrateSettingsForm();
     await applyLanguage(initialLang, { persist: false, skipStaticDom: false });
     scheduleIdle(() => {
       refreshArchiveSummary({ skipIfEmpty: true }).catch(() => {});
