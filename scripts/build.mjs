@@ -94,9 +94,7 @@ for (const file of [
   fs.copyFileSync(path.join(ROOT, file), path.join(OUT, file));
 }
 
-for (const asset of fs.readdirSync(path.join(ROOT, 'assets'))) {
-  fs.copyFileSync(path.join(ROOT, 'assets', asset), path.join(OUT, 'assets', asset));
-}
+fs.cpSync(path.join(ROOT, 'assets'), path.join(OUT, 'assets'), { recursive: true });
 
 // 7. Generate production sw.js precaching the bundled files
 const swSource = fs.readFileSync(path.join(ROOT, 'sw.js'), 'utf8');
