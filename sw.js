@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'danjiki-dojo-v2';
+const CACHE_VERSION = 'danjiki-dojo-v3';
 const APP_SHELL = [
   './',
   './index.html',
@@ -11,6 +11,7 @@ const APP_SHELL = [
   './js/decisionsApi.js',
   './js/alertSystem.js',
   './js/monitorEngine.js',
+  './js/mediaArchive.js',
   './js/locales/en.js',
   './js/locales/zh.js',
   './js/locales/ko.js',

@@ -2,6 +2,10 @@
  * Pure REST client and contract validator for Google's Gemini Decisions API
  * Endpoint: POST https://generativelanguage.googleapis.com/v1beta/decisions
  * Model:    gemini-decision-1 (zero output tokens, calibrated probabilities)
+ *
+ * Supports two question profiles:
+ * - 'forensic' (8 parallel questions, ~946 text tokens): active guarding maximizing 50K TPM
+ * - 'compact'  (4 core questions, ~507 text tokens): away/sleep lightweight probe
  */
 
 export const DECISIONS_API_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
@@ -45,12 +49,11 @@ export function normalizeMediaMimeType(rawMime) {
 }
 
 /**
- * Builds the four orthogonal single-pass questions for fasting accountability.
- * Option keys in `activity_state` are ordered alphabetically to match Google's
- * documented UTF-8 key sort, ensuring any tie resolves safely to `awake_fasting`.
+ * Builds either the 4-question compact profile (away probes) or the 8-question forensic
+ * profile (active guarding maximizing Gemini Decision 1's single-pass parallel scoring).
  */
-export function buildFastingQuestions() {
-  return {
+export function buildFastingQuestions({ profile = 'forensic' } = {}) {
+  const core = {
     person_present: {
       type: 'noul',
       instructions: 'Is a human person visibly present in this media?',
@@ -90,34 +93,113 @@ export function buildFastingQuestions() {
       ],
     },
   };
+
+  if (profile === 'compact') {
+    return core;
+  }
+
+  return {
+    ...core,
+    food_visible: {
+      type: 'noul',
+      instructions: 'Is edible solid food, a snack, meal dish, or food packaging visibly held or within immediate reach?',
+      criteria: {
+        true_description: 'Solid food, snack bag, bowl, plate, chopsticks, spoon, or fork with food visible.',
+        false_description: 'No food visible, or only a plain water/tea cup or bottle.',
+      },
+    },
+    hand_to_mouth_food: {
+      type: 'noul',
+      instructions: 'Is a hand or utensil carrying solid food toward or into the mouth?',
+      criteria: {
+        true_description: 'Hand, chopsticks, fork, spoon, or snack moving food to the mouth.',
+        false_description: 'Resting chin, touching face, gesturing, holding a plain drink, or no hand near mouth.',
+      },
+    },
+    chewing_motion: {
+      type: 'noul',
+      instructions: 'Does the person show clear jaw chewing or biting motion consistent with eating food?',
+      criteria: {
+        true_description: 'Rhythmic chewing, biting into food, or swallowing solid food.',
+        false_description: 'Speaking, smiling, yawning, static jaw, or no face visible.',
+      },
+    },
+    is_caloric_drink: {
+      type: 'noul',
+      instructions: 'Is the person drinking a visibly sweet, milky, or caloric beverage (soda, milk tea, smoothie, juice, alcohol)?',
+      criteria: {
+        true_description: 'Sweetened drink, milk tea, soda can, smoothie, juice, or alcohol being consumed.',
+        false_description: 'Plain water, unsweetened tea, black coffee, or not drinking.',
+      },
+    },
+  };
 }
 
 /**
- * Builds a Decisions API request body from either a video clip or fallback image frames.
+ * Builds a Decisions API request body from one or more media blocks (e.g. 6s high video
+ * paired with 1–2 peak-motion high/ultra_high JPEG keyframes for maximum 50K TPM fidelity).
  */
-export function buildDecisionRequest({ mediaBlocks, resolution = 'high' }) {
+export function buildDecisionRequest({ mediaBlocks, resolution = 'high', questionProfile = 'forensic' }) {
   if (!Array.isArray(mediaBlocks) || mediaBlocks.length === 0) {
     throw new DecisionApiError('No media blocks provided', { code: 'empty_input' });
   }
-  const safeRes = ['low', 'medium', 'high'].includes(resolution) ? resolution : 'low';
-  const input = mediaBlocks.map((block) => ({
-    type: block.type === 'image' ? 'image' : 'video',
-    data: block.base64,
-    mime_type: normalizeMediaMimeType(block.mimeType),
-    resolution: safeRes,
-  }));
+  const defaultRes = ['low', 'medium', 'high'].includes(resolution) ? resolution : 'low';
+  const input = mediaBlocks.map((block) => {
+    const isImage = block.type === 'image';
+    const allowedRes = isImage ? ['low', 'medium', 'high', 'ultra_high'] : ['low', 'medium', 'high'];
+    const blockRes = allowedRes.includes(block.resolution) ? block.resolution : defaultRes;
+    return {
+      type: isImage ? 'image' : 'video',
+      data: block.base64,
+      mime_type: normalizeMediaMimeType(block.mimeType),
+      resolution: blockRes,
+    };
+  });
 
   return {
     model: DECISIONS_MODEL,
     input,
-    questions: buildFastingQuestions(),
+    questions: buildFastingQuestions({ profile: questionProfile }),
+  };
+}
+
+/**
+ * Extracts exact server-reported per-modality token counts (`text`, `image`, `audio`).
+ */
+export function extractTokenBreakdown(usage = {}) {
+  const byModality = Array.isArray(usage.input_tokens_by_modality) ? usage.input_tokens_by_modality : [];
+  let text = 0;
+  let image = 0;
+  let audio = 0;
+  for (const item of byModality) {
+    const mod = String(item?.modality || '').toLowerCase();
+    const tok = Math.max(0, Math.round(Number(item?.tokens) || 0));
+    if (mod === 'text') text += tok;
+    else if (mod === 'image' || mod === 'video') image += tok;
+    else if (mod === 'audio') audio += tok;
+  }
+
+  const totalInput =
+    usage.total_input_tokens != null && Number.isFinite(Number(usage.total_input_tokens)) && Number(usage.total_input_tokens) > 0
+      ? Math.round(Number(usage.total_input_tokens))
+      : usage.total_tokens != null && Number.isFinite(Number(usage.total_tokens)) && Number(usage.total_tokens) > 0
+        ? Math.round(Number(usage.total_tokens))
+        : text + image + audio;
+
+  return {
+    totalInputTokens: totalInput,
+    textTokens: text,
+    imageTokens: image,
+    audioTokens: audio,
+    totalOutputTokens: 0,
+    byModality,
   };
 }
 
 /**
  * Strictly validates Gemini Decision 1 response contract before acting on probabilities.
  */
-export function validateDecisionResponse(response, expectedQuestions = buildFastingQuestions()) {
+export function validateDecisionResponse(response, expectedQuestions = null) {
   if (!response || typeof response !== 'object') {
     throw new DecisionApiError('Empty or non-object API response', { code: 'invalid_response' });
   }
@@ -133,9 +215,13 @@ export function validateDecisionResponse(response, expectedQuestions = buildFast
     throw new DecisionApiError('Missing answers object in response', { code: 'invalid_response' });
   }
 
+  const questions =
+    expectedQuestions ||
+    buildFastingQuestions({ profile: answers.food_visible ? 'forensic' : 'compact' });
+
   const normalizedAnswers = {};
 
-  for (const [key, q] of Object.entries(expectedQuestions)) {
+  for (const [key, q] of Object.entries(questions)) {
     const ans = answers[key];
     if (!ans || typeof ans !== 'object') {
       throw new DecisionApiError(`Missing answer for ${key}`, { code: 'invalid_response' });
@@ -189,7 +275,6 @@ export function validateDecisionResponse(response, expectedQuestions = buildFast
       ) {
         throw new DecisionApiError(`Invalid score for ${key}`, { code: 'invalid_response' });
       }
-      // Clamp tiny rounding overshoot into [0, maxLevel] for clean display
       normalizedAnswers[key] = {
         ...ans,
         score: Math.min(maxLevel, Math.max(0, ans.score)),
@@ -198,12 +283,6 @@ export function validateDecisionResponse(response, expectedQuestions = buildFast
   }
 
   const usage = response.usage || {};
-  const inputTok =
-    usage.total_input_tokens != null && Number.isFinite(Number(usage.total_input_tokens)) && Number(usage.total_input_tokens) > 0
-      ? Number(usage.total_input_tokens)
-      : usage.total_tokens != null && Number.isFinite(Number(usage.total_tokens)) && Number(usage.total_tokens) > 0
-        ? Number(usage.total_tokens)
-        : 0;
   const totalOutputTokens = usage.total_output_tokens != null ? Number(usage.total_output_tokens) : 0;
   if (!Number.isFinite(totalOutputTokens) || totalOutputTokens !== 0) {
     throw new DecisionApiError('Unexpected non-zero output tokens', { code: 'invalid_response' });
@@ -211,17 +290,13 @@ export function validateDecisionResponse(response, expectedQuestions = buildFast
 
   return {
     answers: normalizedAnswers,
-    usage: {
-      totalInputTokens: inputTok,
-      totalOutputTokens: 0,
-      byModality: Array.isArray(usage.input_tokens_by_modality) ? usage.input_tokens_by_modality : [],
-    },
+    usage: extractTokenBreakdown(usage),
   };
 }
 
 /**
  * Deterministic multi-signal fusion turning Gemini Decision 1 calibrated probabilities
- * into a clean fasting verdict with strong false-positive protection.
+ * (both 4-question compact and 8-question forensic profiles) into a clean fasting verdict.
  */
 export function evaluateFastingDecision(
   answers,
@@ -232,6 +307,12 @@ export function evaluateFastingDecision(
   const activity = answers.activity_state.choice;
   const activityProbs = answers.activity_state.probabilities;
   const intensityScore = answers.eating_intensity.score;
+
+  // Optional forensic auxiliary probabilities (present in active 8-question profile)
+  const pFoodVisible = answers.food_visible?.noul ?? null;
+  const pHandToMouth = answers.hand_to_mouth_food?.noul ?? null;
+  const pChewing = answers.chewing_motion?.noul ?? null;
+  const pCaloricDrink = answers.is_caloric_drink?.noul ?? null;
 
   const pDrinking = activityProbs.drinking_beverage ?? 0;
   const pSleeping = activityProbs.sleeping_or_drowsy ?? 0;
@@ -252,19 +333,33 @@ export function evaluateFastingDecision(
     verdict = 'sleeping';
   } else {
     const drinkingDominant = activity === 'drinking_beverage' && pDrinking >= 0.55;
-    const solidCorroborated = intensityScore >= 1.35 || activity === 'eating_food' || pEating >= 0.82;
+    const caloricDrinkDetected = pCaloricDrink !== null && pCaloricDrink >= 0.72 && drinkingDominant;
+    const forensicSolidSignal =
+      pFoodVisible !== null &&
+      pFoodVisible >= 0.65 &&
+      ((pHandToMouth !== null && pHandToMouth >= 0.6) || (pChewing !== null && pChewing >= 0.6));
+    const solidCorroborated =
+      intensityScore >= 1.35 || activity === 'eating_food' || pEating >= 0.82 || forensicSolidSignal;
 
     if (!allowLiquids && drinkingDominant) {
       verdict = 'eating';
       eatingDetected = true;
       violationReason = 'drinking';
+    } else if (allowLiquids && caloricDrinkDetected) {
+      verdict = 'eating';
+      eatingDetected = true;
+      violationReason = 'caloric_drink';
     } else if (allowLiquids && drinkingDominant && pEating < 0.85) {
       verdict = 'hydration';
     } else if (pEating >= eatingThreshold && solidCorroborated) {
       verdict = 'eating';
       eatingDetected = true;
       violationReason = 'eating_food';
-    } else if (pEating >= Math.max(0.45, eatingThreshold - 0.15) || intensityScore >= 1.2) {
+    } else if (
+      pEating >= Math.max(0.45, eatingThreshold - 0.15) ||
+      intensityScore >= 1.2 ||
+      forensicSolidSignal
+    ) {
       verdict = 'ambiguous';
     } else {
       verdict = 'fasting';
@@ -283,6 +378,10 @@ export function evaluateFastingDecision(
       pPerson,
       pEating,
       pDrinking,
+      pFoodVisible,
+      pHandToMouth,
+      pChewing,
+      pCaloricDrink,
       activity,
       activityConfidence: answers.activity_state.confidence,
       intensityScore,
@@ -345,7 +444,6 @@ function classifyHttpError(status, payload, retryAfterHeader) {
       code: 'rate_limited',
       httpStatus: status,
       retryAfterSec: parseRetryAfterSeconds(retryAfterHeader, details),
-      // Handled with full Retry-After backoff by MonitorEngine, NEVER tightly retried here!
       retryable: false,
     });
   }
@@ -473,7 +571,7 @@ export async function postDecisionsRequest(
 }
 
 /**
- * Lightweight ~45-token live verification call to test the user's Gemini Decision 1 API key.
+ * Lightweight ~95-token live verification call to test the user's Gemini Decision 1 API key.
  */
 export async function verifyApiKey(apiKey, options = {}) {
   const body = {
@@ -494,9 +592,11 @@ export async function verifyApiKey(apiKey, options = {}) {
   if (!data?.answers?.ready || typeof data.answers.ready.noul !== 'number') {
     throw new DecisionApiError('Unexpected verification response', { code: 'invalid_response' });
   }
+  const breakdown = extractTokenBreakdown(data?.usage || {});
   return {
     ok: true,
     latencyMs,
-    tokens: Number(data?.usage?.total_input_tokens ?? data?.usage?.total_tokens) || 0,
+    tokens: breakdown.totalInputTokens,
+    breakdown,
   };
 }

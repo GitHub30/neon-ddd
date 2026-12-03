@@ -1,21 +1,24 @@
 /**
- * 6-Second Video Capture & Adaptive Presence/Sleep Guard Engine
+ * 6-Second Video Capture + High-Res Keyframe Hybrid & Adaptive Presence/Sleep Guard Engine
  *
- * - True race-free pipelined 6s MediaRecorder loop when person is present (exact 6s cadence)
- * - Automatic JPEG storyboard fallback with enforced cadence floor if video recording is unavailable
- * - Progressive backoff (15s → 30s → 60s → 120s+) when absent or sleeping
+ * - True race-free pipelined 6s MediaRecorder loop when person is present (4s–6s dynamic RPD pacing)
+ * - Captures up to 2 crisp JPEG keyframes mid-recording so 50K TPM Auto-Scaler can seamlessly
+ *   attach 0, 1, or 2 `high` keyframes alongside the 6s `high` video (~4,762 tok = ~95% of 50K TPM!)
+ * - Preserves actual recorded Blob + keyframe Blobs for browser IndexedDB archival & replay
+ * - Progressive backoff (15s → 30s → 60s → 120s+) with 2s compact probes when absent or sleeping
  * - Zero-token local 64×48 luminance motion wake-up detector during backoff
  * - Consecutive-hit streak confirmation + cooldown-gated incident deduplication
- * - Strict generation token, camera request token, Wake Lock guard, and AbortController
  */
 
 import {
   buildDecisionRequest,
+  buildFastingQuestions,
   validateDecisionResponse,
   evaluateFastingDecision,
   postDecisionsRequest,
   DecisionApiError,
 } from './decisionsApi.js';
+import { getPacificDateKey } from './storage.js';
 
 const MAX_VIDEO_BLOB_BYTES = 10 * 1024 * 1024; // 10 MB safety ceiling
 
@@ -32,13 +35,11 @@ export function isWithinQuietHours(date, startStr, endStr) {
   if (startMin < endMin) {
     return nowMin >= startMin && nowMin < endMin;
   }
-  // Overnight wrap (e.g. 23:00 -> 07:00)
   return nowMin >= startMin || nowMin < endMin;
 }
 
 /**
  * Pure pixel-delta helper for zero-token local motion wake-up detection.
- * Input arrays contain 8-bit grayscale luminance values (0..255).
  */
 export function computeFrameLuminanceAndDelta(currGray, prevGray) {
   if (!currGray || currGray.length === 0) {
@@ -134,13 +135,23 @@ function stopMediaStream(stream) {
 }
 
 export class MonitorEngine {
-  constructor({ quotaManager, getApiKey, getSettings, onStateChange, onDecision, onEatingConfirmed, onError }) {
+  constructor({
+    quotaManager,
+    getApiKey,
+    getSettings,
+    onStateChange,
+    onDecision,
+    onEatingConfirmed,
+    onBackoffSaved,
+    onError,
+  }) {
     this.quotaManager = quotaManager;
     this.getApiKey = getApiKey;
     this.getSettings = getSettings;
     this.onStateChange = onStateChange || (() => {});
     this.onDecision = onDecision || (() => {});
     this.onEatingConfirmed = onEatingConfirmed || (() => {});
+    this.onBackoffSaved = onBackoffSaved || (() => {});
     this.onError = onError || (() => {});
 
     this.stream = null;
@@ -155,7 +166,8 @@ export class MonitorEngine {
     this.lastIncidentAt = 0;
     this.needsHighPrecision = false;
     this.currentIntervalSec = 6;
-    this.phase = 'idle'; // 'idle' | 'recording' | 'analyzing' | 'backoff' | 'quiet_pause' | 'throttled'
+    this.currentTier = 'max_keyframes';
+    this.phase = 'idle';
     this.nextCheckAt = null;
     this.recordStartedAt = null;
     this.recordDurationMs = 6000;
@@ -170,16 +182,14 @@ export class MonitorEngine {
     this.wakeLock = null;
     this.motionCanvas = null;
     this.motionCtx = null;
+    this.keyframeCanvas = null;
+    this.keyframeCtx = null;
     this.prevGray = null;
     this.lastMotionWakeAt = 0;
 
     this._onVisibilityChange = this._handleVisibilityChange.bind(this);
   }
 
-  /**
-   * Acquires webcam video safely with race protection and automatic fallback
-   * if a saved external USB camera was unplugged.
-   */
   async startCamera(videoEl, deviceId = '') {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       throw new Error('CAMERA_UNSUPPORTED');
@@ -214,7 +224,6 @@ export class MonitorEngine {
       }
     }
 
-    // If another startCamera() or stopCamera() happened while awaiting permission, release immediately
     if (reqToken !== this.cameraRequestToken) {
       stopMediaStream(stream);
       return { stream: null, fellBackToDefault, superseded: true };
@@ -288,7 +297,7 @@ export class MonitorEngine {
         if (this.wakeLock === sentinel) this.wakeLock = null;
       });
     } catch {
-      // Wake lock optional
+      // Optional
     }
   }
 
@@ -316,6 +325,7 @@ export class MonitorEngine {
       absentStreak: this.absentStreak,
       eatingStreak: this.eatingStreak,
       currentIntervalSec: this.currentIntervalSec,
+      currentTier: this.currentTier,
       nextCheckAt: this.nextCheckAt,
       recordStartedAt: this.recordStartedAt,
       recordDurationMs: this.recordDurationMs,
@@ -379,7 +389,6 @@ export class MonitorEngine {
     this.recordStartedAt = null;
     this.inFlightPromise = null;
 
-    // Resolve any pending sleep/backoff wait so previous _loop settles cleanly (prevents deadlock!)
     this._cancelWaitAndResume('stopped');
 
     if (this.waitTimer) {
@@ -404,9 +413,6 @@ export class MonitorEngine {
     this._emitState();
   }
 
-  /**
-   * Manually wakes the engine out of an away/sleep backoff immediately.
-   */
   wakeNow() {
     if (!this.running) return;
     if (this.phase === 'backoff') {
@@ -452,6 +458,54 @@ export class MonitorEngine {
     return gray;
   }
 
+  /**
+   * Captures a single crisp JPEG keyframe (both Blob for IndexedDB and base64 for Gemini Decision 1).
+   */
+  async _snapKeyframe() {
+    if (!this.videoEl || this.videoEl.readyState < 2) return null;
+    const vw = this.videoEl.videoWidth || 640;
+    const vh = this.videoEl.videoHeight || 360;
+    const scale = Math.min(1, 640 / Math.max(vw, 1));
+    const w = Math.max(160, Math.round(vw * scale));
+    const h = Math.max(90, Math.round(vh * scale));
+
+    if (!this.keyframeCanvas) {
+      this.keyframeCanvas = document.createElement('canvas');
+      this.keyframeCtx = this.keyframeCanvas.getContext('2d');
+    }
+    if (!this.keyframeCtx) return null;
+    if (this.keyframeCanvas.width !== w || this.keyframeCanvas.height !== h) {
+      this.keyframeCanvas.width = w;
+      this.keyframeCanvas.height = h;
+    }
+    this.keyframeCtx.drawImage(this.videoEl, 0, 0, w, h);
+
+    const blob = await new Promise((resolve) => {
+      if (typeof this.keyframeCanvas.toBlob === 'function') {
+        this.keyframeCanvas.toBlob((b) => resolve(b), 'image/jpeg', 0.82);
+      } else {
+        resolve(null);
+      }
+    });
+
+    if (blob && blob.size > 0) {
+      const base64 = await blobToBase64(blob);
+      return { type: 'image', mimeType: 'image/jpeg', base64, blob, sizeBytes: blob.size };
+    }
+
+    const dataUrl = this.keyframeCanvas.toDataURL('image/jpeg', 0.82);
+    const comma = dataUrl.indexOf(',');
+    if (comma === -1) return null;
+    const b64 = dataUrl.slice(comma + 1);
+    return {
+      type: 'image',
+      mimeType: 'image/jpeg',
+      base64: b64,
+      blob: null,
+      sizeBytes: Math.round(b64.length * 0.75),
+    };
+  }
+
   _waitWithOptionalMotionWake(waitMs, token, allowMotionWake) {
     return new Promise((resolve) => {
       if (!this.running || token !== this.runToken || waitMs <= 0) {
@@ -491,7 +545,6 @@ export class MonitorEngine {
           const { meanBrightness, meanAbsDiff } = computeFrameLuminanceAndDelta(curr, this.prevGray);
           this.prevGray = curr;
 
-          // Ignore dark sleeping bedrooms (<18 brightness); wake on clear human entry (>=14 delta)
           if (meanBrightness >= 18 && meanAbsDiff >= 14) {
             this.lastMotionWakeAt = Date.now();
             this.absentStreak = 0;
@@ -509,12 +562,15 @@ export class MonitorEngine {
         videoBitsPerSecond: 240000,
       });
     } catch {
-      // Safari/WebKit can reject videoBitsPerSecond; retry without bitrate option
       return new MediaRecorder(this.stream, { mimeType: supportedMime });
     }
   }
 
-  async _captureVideoClip(durationMs, token) {
+  /**
+   * Captures a video clip AND up to 2 crisp mid-clip JPEG keyframes (for 50K TPM Max Boost)
+   * without adding any extra latency or blocking the MediaRecorder.
+   */
+  async _captureMediaPackage(durationMs, token, captureKeyframes = true) {
     if (!this.stream || !this.running || token !== this.runToken) return null;
     const supportedMime = selectSupportedVideoMimeType();
     if (!supportedMime) {
@@ -523,6 +579,14 @@ export class MonitorEngine {
 
     this.recordingCancelled = false;
     let recorder = null;
+    const keyframes = [];
+    const kfTimers = [];
+
+    const clearKfTimers = () => {
+      for (const id of kfTimers) clearTimeout(id);
+      kfTimers.length = 0;
+    };
+
     try {
       const chunks = [];
       recorder = this._createMediaRecorder(supportedMime);
@@ -536,6 +600,7 @@ export class MonitorEngine {
         const done = (fn, val) => {
           if (settled) return;
           settled = true;
+          clearKfTimers();
           if (stopTimer) clearTimeout(stopTimer);
           if (watchdogTimer) clearTimeout(watchdogTimer);
           fn(val);
@@ -555,6 +620,26 @@ export class MonitorEngine {
         }
 
         recorder.start();
+
+        // Snap 2 crisp keyframes at 33% and 78% of active clip duration for 50K TPM boost tiers
+        if (captureKeyframes && durationMs >= 3500) {
+          const offsets = [Math.round(durationMs * 0.33), Math.round(durationMs * 0.78)];
+          for (const ms of offsets) {
+            kfTimers.push(
+              setTimeout(() => {
+                if (!this.running || token !== this.runToken || this.recordingCancelled) return;
+                this._snapKeyframe()
+                  .then((kf) => {
+                    if (kf && !this.recordingCancelled && token === this.runToken) {
+                      keyframes.push(kf);
+                    }
+                  })
+                  .catch(() => {});
+              }, ms)
+            );
+          }
+        }
+
         stopTimer = setTimeout(() => {
           if (recorder.state !== 'inactive') {
             try {
@@ -565,7 +650,6 @@ export class MonitorEngine {
           }
         }, durationMs);
 
-        // Watchdog protects against browsers stalling recorder.onstop when tab is backgrounded
         watchdogTimer = setTimeout(() => {
           done(resolve, new Blob(chunks, { type: supportedMime }));
         }, durationMs + 3500);
@@ -582,15 +666,19 @@ export class MonitorEngine {
       const base64 = await blobToBase64(blob);
       if (!this.running || token !== this.runToken) return null;
 
-      return [
-        {
+      return {
+        kind: 'video',
+        videoBlock: {
           type: 'video',
           base64,
           mimeType: supportedMime,
           sizeBytes: blob.size,
         },
-      ];
+        videoBlob: blob,
+        keyframes,
+      };
     } catch {
+      clearKfTimers();
       if (this.activeRecorder === recorder) this.activeRecorder = null;
       if (token === this.runToken) this.recordStartedAt = null;
       if (!this.running || token !== this.runToken || this.recordingCancelled) return null;
@@ -598,24 +686,11 @@ export class MonitorEngine {
     }
   }
 
-  /**
-   * Graceful fallback for browsers without MediaRecorder video support:
-   * captures up to 3 crisp JPEG keyframes across the observation window.
-   */
   async _captureStoryboardFallback(durationMs, token) {
     if (!this.videoEl || this.videoEl.readyState < 2 || !this.running || token !== this.runToken) {
       return null;
     }
     const frames = [];
-    const canvas = document.createElement('canvas');
-    const vw = this.videoEl.videoWidth || 480;
-    const vh = this.videoEl.videoHeight || 270;
-    const scale = Math.min(1, 480 / Math.max(vw, 1));
-    canvas.width = Math.round(vw * scale);
-    canvas.height = Math.round(vh * scale);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-
     if (token === this.runToken) {
       this.recordStartedAt = Date.now();
       this.recordDurationMs = durationMs;
@@ -628,39 +703,87 @@ export class MonitorEngine {
 
     for (let i = 0; i < frameCount; i++) {
       if (!this.running || token !== this.runToken || this.recordingCancelled) return null;
-      ctx.drawImage(this.videoEl, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
-      const comma = dataUrl.indexOf(',');
-      if (comma !== -1) {
-        frames.push({
-          type: 'image',
-          base64: dataUrl.slice(comma + 1),
-          mimeType: 'image/jpeg',
-          sizeBytes: Math.round((dataUrl.length - comma) * 0.75),
-        });
-      }
+      const kf = await this._snapKeyframe();
+      if (kf) frames.push(kf);
       if (i < frameCount - 1) {
         await this._waitWithOptionalMotionWake(stepMs, token, false);
       }
     }
 
     if (token === this.runToken) this.recordStartedAt = null;
-    return frames.length > 0 ? frames : null;
+    if (frames.length === 0) return null;
+    return {
+      kind: 'image_storyboard',
+      videoBlock: null,
+      videoBlob: null,
+      keyframes: frames,
+    };
   }
 
   /**
-   * Runs one Gemini Decision 1 API evaluation safely, returning `{ ok, decision, error }`
-   * without directly mutating loop timers (keeping background pipelining 100% race-free).
+   * Assembles final Decisions API mediaBlocks matching the chosen 50K TPM tier.
    */
-  async _runAnalyzeSafe({ mediaBlocks, plan, token, isAwayProbe, inQuiet, abortRecordingOnTransition = false }) {
+  _assembleMediaBlocksForPlan(mediaPkg, plan) {
+    if (mediaPkg.kind === 'image_storyboard') {
+      const blocks = mediaPkg.keyframes.map((kf) => ({
+        type: 'image',
+        base64: kf.base64,
+        mimeType: kf.mimeType,
+        resolution: plan.resolution === 'high' ? 'high' : 'low',
+      }));
+      return {
+        mediaBlocks: blocks,
+        usedKeyframes: mediaPkg.keyframes,
+        videoBlob: null,
+        mimeType: 'image/jpeg',
+        totalMediaBytes: mediaPkg.keyframes.reduce((s, f) => s + (f.sizeBytes || 0), 0),
+      };
+    }
+
+    const blocks = [
+      {
+        type: 'video',
+        base64: mediaPkg.videoBlock.base64,
+        mimeType: mediaPkg.videoBlock.mimeType,
+        resolution: plan.resolution,
+      },
+    ];
+
+    const wantKf = Math.min(plan.keyframeCount || 0, mediaPkg.keyframes.length);
+    const usedKeyframes = wantKf > 0 ? mediaPkg.keyframes.slice(-wantKf) : [];
+    for (const kf of usedKeyframes) {
+      blocks.push({
+        type: 'image',
+        base64: kf.base64,
+        mimeType: kf.mimeType,
+        resolution: plan.keyframeResolution || 'high',
+      });
+    }
+
+    const totalMediaBytes =
+      (mediaPkg.videoBlob?.size || 0) + usedKeyframes.reduce((s, f) => s + (f.sizeBytes || 0), 0);
+
+    return {
+      mediaBlocks: blocks,
+      usedKeyframes,
+      videoBlob: mediaPkg.videoBlob,
+      mimeType: mediaPkg.videoBlock.mimeType,
+      totalMediaBytes,
+    };
+  }
+
+  async _runAnalyzeSafe({ mediaPkg, plan, token, isAwayProbe, inQuiet, abortRecordingOnTransition = false }) {
     const apiKey = this.getApiKey();
     if (!apiKey) {
       return { ok: false, error: new DecisionApiError('Missing API key', { code: 'missing_api_key' }) };
     }
 
+    const assembled = this._assembleMediaBlocksForPlan(mediaPkg, plan);
+    const expectedQuestions = buildFastingQuestions({ profile: plan.questionProfile });
     const body = buildDecisionRequest({
-      mediaBlocks,
+      mediaBlocks: assembled.mediaBlocks,
       resolution: plan.resolution,
+      questionProfile: plan.questionProfile,
     });
 
     const abortCtrl = new AbortController();
@@ -677,23 +800,47 @@ export class MonitorEngine {
         return { ok: false, error: new DecisionApiError('Aborted', { code: 'aborted' }) };
       }
 
-      // Read FRESH settings so mid-session toggles take effect immediately
       const settings = this.getSettings();
-      const validated = validateDecisionResponse(data);
+      const validated = validateDecisionResponse(data, expectedQuestions);
       const evaluation = evaluateFastingDecision(validated.answers, {
         eatingThreshold: settings.eatingThreshold,
         presenceThreshold: settings.presenceThreshold,
         allowLiquids: settings.allowLiquids,
       });
 
+      this.currentTier = plan.tier;
       this.quotaManager.recordCall({
         tokens: validated.usage.totalInputTokens,
+        textTokens: validated.usage.textTokens,
+        imageTokens: validated.usage.imageTokens,
+        audioTokens: validated.usage.audioTokens,
+        tier: plan.tier,
         resolution: plan.resolution,
         isAwayOrSleeping: isAwayProbe || evaluation.isAwayOrSleeping,
+        updateAverage: plan.tier === 'away_probe' || plan.durationSec >= 5.5,
       });
 
       const wasPresent = this.absentStreak === 0;
       const nowMs = Date.now();
+      const clipId = `clip-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+      const dateKey = getPacificDateKey(new Date(nowMs));
+
+      const mediaAttachment = {
+        mediaType: mediaPkg.kind,
+        mimeType: assembled.mimeType,
+        sizeBytes: assembled.totalMediaBytes,
+        videoBlob: assembled.videoBlob,
+        keyframeBlobs: assembled.usedKeyframes.map((k) => k.blob).filter(Boolean),
+        keyframeCount: assembled.usedKeyframes.length,
+      };
+
+      const tokenDetails = {
+        totalInput: validated.usage.totalInputTokens,
+        text: validated.usage.textTokens,
+        image: validated.usage.imageTokens,
+        audio: validated.usage.audioTokens,
+        output: 0,
+      };
 
       if (evaluation.isAwayOrSleeping) {
         this.absentStreak += 1;
@@ -707,13 +854,14 @@ export class MonitorEngine {
               settings.maxBackoffSec
             );
 
-        // If we transitioned from active -> away while next 6s clip is recording, cancel it early!
         if (abortRecordingOnTransition && wasPresent) {
           this._cancelActiveRecording();
         }
 
         const awayPayload = {
+          id: clipId,
           timestamp: nowMs,
+          dateKey,
           verdict: evaluation.verdict,
           eatingDetected: false,
           violationReason: null,
@@ -724,13 +872,15 @@ export class MonitorEngine {
           requiredStreak: settings.consecutiveHitsRequired,
           alertTriggered: false,
           verifyingEating: false,
+          tier: plan.tier,
           resolution: plan.resolution,
           clipDurationSec: plan.durationSec,
           nextIntervalSec: this.currentIntervalSec,
           tokens: validated.usage.totalInputTokens,
+          tokenDetails,
           latencyMs,
           metrics: evaluation.metrics,
-          mediaKind: mediaBlocks[0]?.type || 'video',
+          media: mediaAttachment,
         };
 
         this.onDecision(awayPayload);
@@ -758,7 +908,9 @@ export class MonitorEngine {
       }
 
       const decisionPayload = {
+        id: clipId,
         timestamp: nowMs,
+        dateKey,
         verdict: evaluation.verdict,
         eatingDetected: evaluation.eatingDetected,
         violationReason: evaluation.violationReason,
@@ -770,13 +922,15 @@ export class MonitorEngine {
         alertTriggered: streakResult.shouldAlert,
         continuingEating: streakResult.isContinuingEating,
         verifyingEating: streakResult.isVerifying,
+        tier: plan.tier,
         resolution: plan.resolution,
         clipDurationSec: plan.durationSec,
         nextIntervalSec: this.currentIntervalSec,
         tokens: validated.usage.totalInputTokens,
+        tokenDetails,
         latencyMs,
         metrics: evaluation.metrics,
-        mediaKind: mediaBlocks[0]?.type || 'video',
+        media: mediaAttachment,
       };
 
       this.onDecision(decisionPayload);
@@ -812,7 +966,10 @@ export class MonitorEngine {
     await this._waitWithOptionalMotionWake(waitSec * 1000, token, allowMotionWake);
     if (shouldCountSaved && this.running && token === this.runToken) {
       const actualWaitedSec = (Date.now() - startMs) / 1000;
-      this.quotaManager.recordSavedRequests(actualWaitedSec, activeIntervalSec);
+      const skipped = this.quotaManager.recordSavedRequests(actualWaitedSec, activeIntervalSec);
+      if (skipped > 0) {
+        this.onBackoffSaved({ skipped, dateKey: getPacificDateKey(new Date()) });
+      }
     }
   }
 
@@ -820,7 +977,6 @@ export class MonitorEngine {
     while (this.running && token === this.runToken) {
       const settings = this.getSettings();
 
-      // 1. Check optional Quiet Sleep Hours
       const inQuiet =
         settings.quietHoursEnabled &&
         isWithinQuietHours(new Date(), settings.quietStart, settings.quietEnd);
@@ -835,13 +991,20 @@ export class MonitorEngine {
 
       const isAwayMode = this.absentStreak > 0 || inQuiet;
 
-      // 2. Capture video clip (6s active, 2s probe when away/sleeping)
-      //    When active, previous clip's API call completes IN PARALLEL during this recording!
-      const captureDurationSec = isAwayMode ? settings.awayProbeDurationSec : settings.clipDurationSec;
-      const cycleStartMs = Date.now();
-      const mediaBlocks = await this._captureVideoClip(captureDurationSec * 1000, token);
+      // Determine clip duration (supports 4s turbo when surplus RPD turbo is ON, 6s standard, 2s away probe)
+      const pacePreview = this.quotaManager.computeOptimalDailyCadence({
+        activeIntervalSec: settings.activeIntervalSec,
+        surplusTurboEnabled: settings.surplusTurboEnabled,
+        rpdConservationEnabled: settings.rpdConservationEnabled,
+      });
+      const captureDurationSec = isAwayMode
+        ? settings.awayProbeDurationSec
+        : Math.min(settings.clipDurationSec, pacePreview.recommendedIntervalSec);
+      const captureKeyframes = !isAwayMode && settings.resolutionMode !== 'eco';
 
-      // 3. Settle any background in-flight API call from the previous clip BEFORE dispatching this one
+      const cycleStartMs = Date.now();
+      const mediaPkg = await this._captureMediaPackage(captureDurationSec * 1000, token, captureKeyframes);
+
       const prev = await this._settleInFlight(token);
       if (!this.running || token !== this.runToken) return;
 
@@ -851,7 +1014,6 @@ export class MonitorEngine {
         continue;
       }
 
-      // If previous clip transitioned us into away/sleeping while we were recording, enter backoff cleanly
       if (prev.hadPending && prev.decision?.isAwayOrSleeping) {
         const freshSettings = this.getSettings();
         this.phase = 'backoff';
@@ -865,9 +1027,9 @@ export class MonitorEngine {
         continue;
       }
 
-      if (!mediaBlocks) continue;
+      if (!mediaPkg) continue;
 
-      // 4. Re-read FRESH settings & plan quota RIGHT BEFORE dispatching (zero staleness!)
+      // Plan with 100% fresh settings & fresh 60s rolling TPM window right before dispatch!
       const freshSettings = this.getSettings();
       const nowQuiet =
         freshSettings.quietHoursEnabled &&
@@ -882,6 +1044,7 @@ export class MonitorEngine {
         clipDurationSec: freshSettings.clipDurationSec,
         awayProbeDurationSec: freshSettings.awayProbeDurationSec,
         rpdConservationEnabled: freshSettings.rpdConservationEnabled,
+        surplusTurboEnabled: freshSettings.surplusTurboEnabled,
       });
 
       if (!plan.allowed) {
@@ -895,21 +1058,20 @@ export class MonitorEngine {
         continue;
       }
 
-      // 5. Enforce active cadence floor (prevents storyboard fallback from firing faster than 6s)
-      const captureElapsedMs = Date.now() - cycleStartMs;
-      const targetCycleMs = plan.effectiveIntervalSec * 1000;
-      if (!nowAway && captureElapsedMs < targetCycleMs - 150) {
-        this.phase = 'analyzing';
-        await this._waitWithOptionalMotionWake(targetCycleMs - captureElapsedMs, token, false);
-        if (!this.running || token !== this.runToken) return;
-      }
-
-      // 6. Dispatch to Gemini Decision 1 (true pipeline when active at 6s; sequential when away/quiet)
-      const canPipeline = !nowAway && !nowQuiet && plan.effectiveIntervalSec <= freshSettings.clipDurationSec;
+      const canPipeline = !nowAway && !nowQuiet && plan.effectiveIntervalSec <= captureDurationSec;
 
       if (canPipeline) {
+        // Guard against unexpected early MediaRecorder termination so RPM/TPM cadence stays exact
+        const captureElapsedMs = Date.now() - cycleStartMs;
+        const targetCycleMs = plan.effectiveIntervalSec * 1000;
+        if (captureElapsedMs < targetCycleMs - 150) {
+          this.phase = 'analyzing';
+          await this._waitWithOptionalMotionWake(targetCycleMs - captureElapsedMs, token, false);
+          if (!this.running || token !== this.runToken) return;
+        }
+
         this.inFlightPromise = this._runAnalyzeSafe({
-          mediaBlocks,
+          mediaPkg,
           plan,
           token,
           isAwayProbe: false,
@@ -922,7 +1084,7 @@ export class MonitorEngine {
       this.phase = 'analyzing';
       this._emitState();
       const res = await this._runAnalyzeSafe({
-        mediaBlocks,
+        mediaPkg,
         plan,
         token,
         isAwayProbe: nowAway,
@@ -939,13 +1101,14 @@ export class MonitorEngine {
       }
 
       const postSettings = this.getSettings();
+      const elapsedCycleSec = (Date.now() - cycleStartMs) / 1000;
       const waitSec = nowQuiet
         ? postSettings.maxBackoffSec
         : this.absentStreak > 0
           ? this.currentIntervalSec
-          : Math.max(0, plan.effectiveIntervalSec - captureDurationSec);
+          : Math.max(0, plan.effectiveIntervalSec - elapsedCycleSec);
 
-      if (waitSec > 0) {
+      if (waitSec > 0.15) {
         const isSaving = this.absentStreak > 0 || nowQuiet;
         this.phase = isSaving ? 'backoff' : 'analyzing';
         await this._waitAndRecordSaved(
@@ -978,7 +1141,6 @@ export class MonitorEngine {
       return true;
     }
 
-    // Transient error or safety block: notify UI without crashing the session
     this.onError({ code, message: err?.message, fatal: false });
     await this._waitWithOptionalMotionWake(4000, token, false);
     return true;

@@ -1130,6 +1130,8 @@ details[open] > summary .chevron {
   font-size: 0.94rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .progress-bar {
@@ -1184,6 +1186,15 @@ details[open] > summary .chevron {
   display: block;
 }
 
+.quota-kpi-sub {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+
 .strategy-callout {
   padding: 14px 16px;
   border-radius: var(--radius-md);
@@ -1199,7 +1210,7 @@ details[open] > summary .chevron {
   font-size: 0.92rem;
 }
 
-/* ---------- Logs & Incidents ---------- */
+/* ---------- Logs, Incidents & IndexedDB Video/Token Archive ---------- */
 .tab-bar {
   display: inline-flex;
   gap: 4px;
@@ -1207,6 +1218,7 @@ details[open] > summary .chevron {
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
   border: 1px solid var(--border);
+  flex-wrap: wrap;
 }
 
 .tab-btn {
@@ -1228,11 +1240,124 @@ details[open] > summary .chevron {
   box-shadow: var(--shadow-sm);
 }
 
+.archive-summary-bar {
+  margin-bottom: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.84rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.clip-player-card {
+  margin-bottom: 16px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  border: 1px solid var(--control-border);
+}
+
+.clip-player-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.clip-player-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+}
+
+.clip-player-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.clip-player-stage {
+  min-width: 0;
+}
+
+.archive-video {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  background: #141815;
+  border: 1px solid var(--border);
+  display: block;
+}
+
+.player-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.player-meta-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.player-meta-label {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.player-meta-val {
+  color: var(--text);
+  font-weight: 700;
+  text-align: right;
+}
+
+.player-keyframes-wrap {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.player-kf-label {
+  margin: 0 0 8px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.keyframe-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 220px));
+  gap: 10px;
+}
+
+.keyframe-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  display: block;
+  background: #141815;
+}
+
 .log-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 360px;
+  max-height: 380px;
   overflow-y: auto;
 }
 
@@ -1264,6 +1389,19 @@ details[open] > summary .chevron {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.log-row-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.log-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .log-time {
@@ -1305,6 +1443,55 @@ details[open] > summary .chevron {
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   font-size: 0.8rem;
+}
+
+.archive-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.archive-daily-block {
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.archive-subhead {
+  margin: 0 0 10px;
+  font-size: 0.94rem;
+  font-weight: 700;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.daily-token-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+  min-width: 520px;
+}
+
+.daily-token-table th,
+.daily-token-table td {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+}
+
+.daily-token-table th {
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-weight: 700;
+  font-size: 0.78rem;
+}
+
+.daily-token-table tbody tr:last-child td {
+  border-bottom: 0;
 }
 
 /* ---------- Guide / Specs / AIO-AEO FAQ ---------- */
@@ -1425,7 +1612,8 @@ details[open] > summary .chevron {
 }
 
 @media (max-width: 960px) {
-  .dojo-grid {
+  .dojo-grid,
+  .clip-player-body {
     grid-template-columns: 1fr;
   }
 

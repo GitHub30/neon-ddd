@@ -1,7 +1,8 @@
 /**
  * Safe browser storage layer for Digital Danjiki Dojo.
  * Handles localStorage/sessionStorage isolation, strict deserialization sanitization,
- * QuotaExceededError safety, API key persistence preference, and PT daily reset keys.
+ * QuotaExceededError safety, API key persistence preference, rolling 60s window persistence,
+ * and Pacific Time daily reset calculations.
  */
 
 const PREFIX = 'ddd_v1_';
@@ -11,6 +12,7 @@ const KEYS = {
   SETTINGS: `${PREFIX}settings`,
   SESSION: `${PREFIX}fasting_session`,
   QUOTA_DAY: `${PREFIX}quota_day`,
+  ROLLING_WINDOW: `${PREFIX}rolling_window`,
   LOGS: `${PREFIX}decision_logs`,
   INCIDENTS: `${PREFIX}incidents`,
   THEME: `${PREFIX}theme`,
@@ -26,7 +28,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   eatingThreshold: 0.65,
   presenceThreshold: 0.5,
   allowLiquids: true,
-  resolutionMode: 'auto', // 'auto' | 'high' | 'eco'
+  resolutionMode: 'max', // 'max' (50K TPM/10K RPD Maximize) | 'auto' | 'high' | 'eco'
+  surplusTurboEnabled: false,
+  videoSaveMode: 'all', // 'all' | 'incidents' | 'metadata_only'
+  videoStorageCapMb: 150, // 50 | 150 | 500
   motionWakeEnabled: true,
   soundEnabled: true,
   voiceEnabled: false,
@@ -42,7 +47,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   preferredCameraId: '',
 });
 
-const MAX_LOGS = 60;
+const MAX_LOGS = 80;
 const MAX_INCIDENTS = 40;
 const VALID_VERDICTS = new Set(['fasting', 'hydration', 'ambiguous', 'eating', 'away', 'sleeping']);
 const VALID_ACTIVITIES = new Set([
@@ -52,10 +57,12 @@ const VALID_ACTIVITIES = new Set([
   'no_person',
   'sleeping_or_drowsy',
 ]);
+const VALID_TIERS = new Set(['max_keyframes', 'high_keyframe', 'high_video', 'eco_video', 'away_probe']);
 
 let cachedLocalStorage;
 let cachedSessionStorage;
 let cachedPtFormatter = null;
+let cachedPtClockFormatter = null;
 
 function getSafeStorage(kind = 'local') {
   if (kind === 'session' && cachedSessionStorage !== undefined) return cachedSessionStorage;
@@ -130,6 +137,32 @@ export function getPacificDateKey(date = new Date()) {
   }
 }
 
+/**
+ * Returns remaining seconds until the next 00:00 America/Los_Angeles reset.
+ */
+export function getSecondsUntilPacificMidnight(date = new Date()) {
+  try {
+    if (!cachedPtClockFormatter) {
+      cachedPtClockFormatter = new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'America/Los_Angeles',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      });
+    }
+    const parts = cachedPtClockFormatter.formatToParts(date);
+    const h = Number(parts.find((p) => p.type === 'hour')?.value || 0);
+    const m = Number(parts.find((p) => p.type === 'minute')?.value || 0);
+    const s = Number(parts.find((p) => p.type === 'second')?.value || 0);
+    const elapsedSec = h * 3600 + m * 60 + s;
+    return Math.max(60, 86400 - elapsedSec);
+  } catch {
+    const elapsedUtc = date.getUTCHours() * 3600 + date.getUTCMinutes() * 60 + date.getUTCSeconds();
+    return Math.max(60, 86400 - elapsedUtc);
+  }
+}
+
 export function loadApiKey() {
   const session = getSafeStorage('session');
   const local = getSafeStorage('local');
@@ -181,7 +214,7 @@ function sanitizeTimeStr(val, fallback) {
 export function sanitizeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   return {
-    activeIntervalSec: clampNumber(src.activeIntervalSec, 6, 30, DEFAULT_SETTINGS.activeIntervalSec),
+    activeIntervalSec: clampNumber(src.activeIntervalSec, 4, 30, DEFAULT_SETTINGS.activeIntervalSec),
     clipDurationSec: clampNumber(src.clipDurationSec, 4, 10, DEFAULT_SETTINGS.clipDurationSec),
     awayProbeDurationSec: clampNumber(src.awayProbeDurationSec, 2, 4, DEFAULT_SETTINGS.awayProbeDurationSec),
     maxBackoffSec: clampNumber(src.maxBackoffSec, 30, 300, DEFAULT_SETTINGS.maxBackoffSec),
@@ -193,9 +226,15 @@ export function sanitizeSettings(raw) {
       clampNumber(src.presenceThreshold, 0.3, 0.8, DEFAULT_SETTINGS.presenceThreshold).toFixed(2)
     ),
     allowLiquids: typeof src.allowLiquids === 'boolean' ? src.allowLiquids : DEFAULT_SETTINGS.allowLiquids,
-    resolutionMode: ['auto', 'high', 'eco'].includes(src.resolutionMode)
+    resolutionMode: ['max', 'auto', 'high', 'eco'].includes(src.resolutionMode)
       ? src.resolutionMode
       : DEFAULT_SETTINGS.resolutionMode,
+    surplusTurboEnabled:
+      typeof src.surplusTurboEnabled === 'boolean' ? src.surplusTurboEnabled : DEFAULT_SETTINGS.surplusTurboEnabled,
+    videoSaveMode: ['all', 'incidents', 'metadata_only'].includes(src.videoSaveMode)
+      ? src.videoSaveMode
+      : DEFAULT_SETTINGS.videoSaveMode,
+    videoStorageCapMb: clampNumber(src.videoStorageCapMb, 20, 1000, DEFAULT_SETTINGS.videoStorageCapMb),
     motionWakeEnabled:
       typeof src.motionWakeEnabled === 'boolean' ? src.motionWakeEnabled : DEFAULT_SETTINGS.motionWakeEnabled,
     soundEnabled: typeof src.soundEnabled === 'boolean' ? src.soundEnabled : DEFAULT_SETTINGS.soundEnabled,
@@ -259,13 +298,28 @@ export function loadDailyQuota(now = new Date()) {
   const today = getPacificDateKey(now);
   const data = safeReadJson(local, KEYS.QUOTA_DAY, null);
   if (!data || data.dateKey !== today) {
-    return { dateKey: today, requests: 0, tokens: 0, highResRequests: 0, awayChecks: 0, savedByBackoff: 0 };
+    return {
+      dateKey: today,
+      requests: 0,
+      tokens: 0,
+      textTokens: 0,
+      imageTokens: 0,
+      audioTokens: 0,
+      highResRequests: 0,
+      maxBoostRequests: 0,
+      awayChecks: 0,
+      savedByBackoff: 0,
+    };
   }
   return {
     dateKey: today,
     requests: Math.max(0, Math.floor(Number(data.requests) || 0)),
     tokens: Math.max(0, Math.floor(Number(data.tokens) || 0)),
+    textTokens: Math.max(0, Math.floor(Number(data.textTokens) || 0)),
+    imageTokens: Math.max(0, Math.floor(Number(data.imageTokens) || 0)),
+    audioTokens: Math.max(0, Math.floor(Number(data.audioTokens) || 0)),
     highResRequests: Math.max(0, Math.floor(Number(data.highResRequests) || 0)),
+    maxBoostRequests: Math.max(0, Math.floor(Number(data.maxBoostRequests) || 0)),
     awayChecks: Math.max(0, Math.floor(Number(data.awayChecks) || 0)),
     savedByBackoff: Math.max(0, Math.floor(Number(data.savedByBackoff) || 0)),
   };
@@ -274,6 +328,27 @@ export function loadDailyQuota(now = new Date()) {
 export function saveDailyQuota(quota) {
   const local = getSafeStorage('local');
   safeWriteJson(local, KEYS.QUOTA_DAY, quota);
+}
+
+/**
+ * Persists the 60-second rolling TPM/RPM window so page refreshes never lose TPM awareness.
+ */
+export function loadRollingWindow(nowMs = Date.now()) {
+  const local = getSafeStorage('local');
+  const raw = safeReadJson(local, KEYS.ROLLING_WINDOW, []);
+  if (!Array.isArray(raw)) return [];
+  const cutoff = nowMs - 60000;
+  return raw
+    .filter((item) => item && typeof item === 'object' && Number.isFinite(Number(item.ts)) && Number.isFinite(Number(item.tokens)))
+    .map((item) => ({ ts: Number(item.ts), tokens: Math.max(0, Math.round(Number(item.tokens))) }))
+    .filter((item) => item.ts > cutoff && item.ts <= nowMs + 5000)
+    .slice(-220);
+}
+
+export function saveRollingWindow(entries) {
+  const local = getSafeStorage('local');
+  const safe = Array.isArray(entries) ? entries.slice(-220) : [];
+  safeWriteJson(local, KEYS.ROLLING_WINDOW, safe);
 }
 
 export function sanitizeLogs(raw) {
@@ -292,11 +367,17 @@ export function sanitizeLogs(raw) {
       activity: VALID_ACTIVITIES.has(item.activity) ? item.activity : 'awake_fasting',
       intensity: clampNumber(item.intensity, 0, 3, 0),
       tokens: Math.max(0, Math.floor(Number(item.tokens) || 0)),
+      textTokens: Math.max(0, Math.floor(Number(item.textTokens) || 0)),
+      imageTokens: Math.max(0, Math.floor(Number(item.imageTokens) || 0)),
+      audioTokens: Math.max(0, Math.floor(Number(item.audioTokens) || 0)),
       latencyMs: Math.max(0, Math.floor(Number(item.latencyMs) || 0)),
       resolution: ['low', 'medium', 'high'].includes(item.resolution) ? item.resolution : 'low',
-      nextIntervalSec: clampNumber(item.nextIntervalSec, 6, 300, 6),
+      tier: VALID_TIERS.has(item.tier) ? item.tier : 'high_video',
+      nextIntervalSec: clampNumber(item.nextIntervalSec, 4, 300, 6),
       eatingStreak: Math.max(0, Math.floor(Number(item.eatingStreak) || 0)),
       requiredStreak: Math.round(clampNumber(item.requiredStreak, 1, 3, 2)),
+      hasVideo: Boolean(item.hasVideo),
+      keyframeCount: Math.max(0, Math.floor(Number(item.keyframeCount) || 0)),
     });
     if (out.length >= MAX_LOGS) break;
   }
@@ -321,13 +402,17 @@ export function sanitizeIncidents(raw) {
     const ts = Number(item.timestamp);
     if (!Number.isFinite(ts) || ts <= 0) continue;
     const sessionStart = item.sessionStartedAt != null ? Number(item.sessionStartedAt) : null;
+    const reason = ['drinking', 'caloric_drink', 'eating_food'].includes(item.reason)
+      ? item.reason
+      : 'eating_food';
     out.push({
       id: typeof item.id === 'string' ? item.id.slice(0, 64) : `inc-${ts}`,
+      clipId: typeof item.clipId === 'string' ? item.clipId.slice(0, 64) : null,
       timestamp: ts,
       prob: clampNumber(item.prob, 0, 1, 0),
       intensity: clampNumber(item.intensity, 0, 3, 0),
       streak: Math.max(1, Math.floor(Number(item.streak) || 1)),
-      reason: item.reason === 'drinking' ? 'drinking' : 'eating_food',
+      reason,
       revoked: Boolean(item.revoked),
       sessionStartedAt: sessionStart !== null && Number.isFinite(sessionStart) && sessionStart > 0 ? sessionStart : null,
     });

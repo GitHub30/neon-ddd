@@ -13,6 +13,7 @@ import {
   applyDomTranslations,
 } from './i18n.js';
 import {
+  getPacificDateKey,
   loadApiKey,
   saveApiKey,
   clearApiKey,
@@ -33,6 +34,7 @@ import { QuotaManager } from './quotaManager.js';
 import { verifyApiKey } from './decisionsApi.js';
 import { AlertSystem } from './alertSystem.js';
 import { MonitorEngine } from './monitorEngine.js';
+import { MediaArchive } from './mediaArchive.js';
 
 const ENSO_CIRCUMFERENCE = 2 * Math.PI * 84; // 527.79
 
@@ -45,6 +47,20 @@ const state = {
   session: loadFastingSession(),
   logs: loadLogs(),
   incidents: loadIncidents(),
+  archiveClips: [],
+  dailyTokenHistory: [],
+  archiveStats: {
+    savedVideoCount: 0,
+    totalMediaBytes: 0,
+    lifetimeRequests: 0,
+    lifetimeTokens: 0,
+    lifetimeTextTokens: 0,
+    lifetimeImageTokens: 0,
+    lifetimeAudioTokens: 0,
+  },
+  activePlayerClipId: null,
+  activePlayerClipRecord: null,
+  playerObjectUrls: [],
   activeLogTab: 'all',
   lastDecision: null,
   activeBanner: null, // { incident, isDemo }
@@ -61,6 +77,7 @@ const state = {
     absentStreak: 0,
     eatingStreak: 0,
     currentIntervalSec: 6,
+    currentTier: 'max_keyframes',
     nextCheckAt: null,
     recordStartedAt: null,
     recordDurationMs: 6000,
@@ -70,6 +87,7 @@ const state = {
 
 const quotaManager = new QuotaManager({ persist: true });
 const alertSystem = new AlertSystem();
+const mediaArchive = new MediaArchive();
 const $ = (id) => document.getElementById(id);
 
 function t(key, vars) {
@@ -103,6 +121,12 @@ function formatTime(ts) {
 function formatPercent(p) {
   if (typeof p !== 'number' || !Number.isFinite(p)) return '--';
   return `${Math.round(p * 100)}%`;
+}
+
+function formatTierLabel(tier) {
+  const valid = ['max_keyframes', 'high_keyframe', 'high_video', 'eco_video', 'away_probe'];
+  const key = valid.includes(tier) ? `tier_${tier}` : 'tier_high_video';
+  return t(key);
 }
 
 // -------------------- Theme & Language --------------------
@@ -147,6 +171,10 @@ async function applyLanguage(lang, { persist = true, skipStaticDom = false } = {
   renderTimer(true);
   renderQuota();
   renderLogs();
+  renderArchive();
+  if (state.activePlayerClipRecord) {
+    renderClipPlayerMeta(state.activePlayerClipRecord);
+  }
 }
 
 // -------------------- API Key Onboarding --------------------
@@ -298,10 +326,13 @@ function renderActiveBanner() {
   const { incident, isDemo } = state.activeBanner;
   const probPct = Math.round((incident.prob ?? 0) * 100);
   titleEl.textContent = isDemo ? t('alert_banner_title_demo') : t('alert_banner_title');
-  bodyEl.textContent =
-    incident.reason === 'drinking'
-      ? t('alert_banner_body_drink', { streak: incident.streak, prob: probPct })
-      : t('alert_banner_body', { streak: incident.streak, prob: probPct });
+  if (incident.reason === 'caloric_drink') {
+    bodyEl.textContent = t('alert_banner_body_caloric', { streak: incident.streak, prob: probPct });
+  } else if (incident.reason === 'drinking') {
+    bodyEl.textContent = t('alert_banner_body_drink', { streak: incident.streak, prob: probPct });
+  } else {
+    bodyEl.textContent = t('alert_banner_body', { streak: incident.streak, prob: probPct });
+  }
 
   if (fpBtn) fpBtn.hidden = isDemo;
   banner.hidden = false;
@@ -312,6 +343,9 @@ function revokeIncident(incidentId) {
   if (!target || target.revoked) return;
   target.revoked = true;
   saveIncidents(state.incidents);
+  if (target.clipId) {
+    mediaArchive.markClipAsIncident(target.clipId, false).catch(() => {});
+  }
 
   // Only adjust active session counters if this incident belongs to the active fasting session
   const matchesCurrentSession =
@@ -345,23 +379,86 @@ const monitor = new MonitorEngine({
   onDecision(decision) {
     state.lastDecision = decision;
     setGuardError(null);
+
+    const saveMode = state.settings.videoSaveMode || 'all';
+    const isNotable =
+      decision.verdict === 'eating' || decision.verdict === 'ambiguous' || decision.alertTriggered;
+    const shouldSaveMedia =
+      saveMode === 'all' || (saveMode === 'incidents' && isNotable);
+
+    const savedVideoBlob = shouldSaveMedia ? (decision.media?.videoBlob || null) : null;
+    const savedKeyframes = shouldSaveMedia ? (decision.media?.keyframeBlobs || []) : [];
+    const savedSizeBytes = shouldSaveMedia ? (decision.media?.sizeBytes || 0) : 0;
+    const td = decision.tokenDetails || {
+      totalInput: decision.tokens || 0,
+      text: 0,
+      image: 0,
+      audio: 0,
+      output: 0,
+    };
+
+    const clipId = decision.id || `clip-${decision.timestamp}-${Math.random().toString(36).slice(2, 7)}`;
+
     state.logs.unshift({
-      id: `${decision.timestamp}-${Math.random().toString(36).slice(2, 7)}`,
+      id: clipId,
       timestamp: decision.timestamp,
       verdict: decision.verdict,
       pPerson: decision.metrics.pPerson,
       pEating: decision.metrics.pEating,
       activity: decision.metrics.activity,
       intensity: decision.metrics.intensityScore,
-      tokens: decision.tokens,
+      tokens: td.totalInput,
+      textTokens: td.text,
+      imageTokens: td.image,
+      audioTokens: td.audio,
       latencyMs: decision.latencyMs,
       resolution: decision.resolution,
+      tier: decision.tier || 'high_video',
       nextIntervalSec: decision.nextIntervalSec,
       eatingStreak: decision.eatingStreak,
       requiredStreak: decision.requiredStreak,
+      hasVideo: Boolean(savedVideoBlob),
+      keyframeCount: savedKeyframes.length,
     });
-    state.logs = state.logs.slice(0, 60);
+    state.logs = state.logs.slice(0, 80);
     saveLogs(state.logs);
+
+    // Persist exact submitted clip & daily token breakdown asynchronously in IndexedDB
+    Promise.all([
+      mediaArchive.saveClip(
+        {
+          id: clipId,
+          timestamp: decision.timestamp,
+          dateKey: decision.dateKey || getPacificDateKey(new Date(decision.timestamp)),
+          verdict: decision.verdict,
+          isIncident: Boolean(decision.alertTriggered),
+          tier: decision.tier || 'high_video',
+          resolution: decision.resolution,
+          clipDurationSec: decision.clipDurationSec || 6,
+          latencyMs: decision.latencyMs,
+          nextIntervalSec: decision.nextIntervalSec,
+          tokens: td,
+          metrics: decision.metrics,
+          mediaType: decision.media?.mediaType || 'video',
+          mimeType: decision.media?.mimeType || 'video/webm',
+          sizeBytes: savedSizeBytes,
+          videoBlob: savedVideoBlob,
+          keyframeBlobs: savedKeyframes,
+        },
+        { capMb: state.settings.videoStorageCapMb || 150 }
+      ),
+      mediaArchive.recordDailyTokens({
+        dateKey: decision.dateKey || getPacificDateKey(new Date(decision.timestamp)),
+        totalInput: td.totalInput,
+        text: td.text,
+        image: td.image,
+        audio: td.audio,
+        tier: decision.tier || 'high_video',
+        requestDelta: 1,
+      }),
+    ])
+      .then(() => refreshArchiveSummary())
+      .catch(() => {});
 
     renderGuardStatus();
     renderMetrics();
@@ -369,13 +466,17 @@ const monitor = new MonitorEngine({
     renderLogs();
   },
   onEatingConfirmed(decision) {
+    const isCaloricDrink = decision.violationReason === 'caloric_drink';
     const isDrink = decision.violationReason === 'drinking';
-    const relevantProb = isDrink
-      ? (decision.metrics.pDrinking ?? decision.metrics.activityConfidence ?? 0.8)
-      : (decision.metrics.pEating ?? 0.8);
+    const relevantProb = isCaloricDrink
+      ? (decision.metrics.pCaloricDrink ?? decision.metrics.pDrinking ?? 0.8)
+      : isDrink
+        ? (decision.metrics.pDrinking ?? decision.metrics.activityConfidence ?? 0.8)
+        : (decision.metrics.pEating ?? 0.8);
 
     const incident = {
       id: `inc-${decision.timestamp}-${Math.random().toString(36).slice(2, 6)}`,
+      clipId: decision.id || null,
       timestamp: decision.timestamp,
       prob: relevantProb,
       intensity: decision.metrics.intensityScore,
@@ -388,6 +489,10 @@ const monitor = new MonitorEngine({
     state.incidents = state.incidents.slice(0, 40);
     saveIncidents(state.incidents);
 
+    if (incident.clipId) {
+      mediaArchive.markClipAsIncident(incident.clipId, true).catch(() => {});
+    }
+
     state.session.violations += 1;
     saveFastingSession(state.session);
     renderTimer(true);
@@ -396,9 +501,15 @@ const monitor = new MonitorEngine({
     showEatingBanner(incident, false);
 
     const probPct = Math.round(relevantProb * 100);
+    const notifBody = isCaloricDrink
+      ? t('alert_notif_body_caloric', { prob: probPct })
+      : isDrink
+        ? t('alert_notif_body_drink', { prob: probPct })
+        : t('alert_notif_body', { prob: probPct });
+
     alertSystem.triggerEatingAlert({
       title: t('alert_notif_title'),
-      body: isDrink ? t('alert_notif_body_drink', { prob: probPct }) : t('alert_notif_body', { prob: probPct }),
+      body: notifBody,
       voiceText: t('alert_voice_text'),
       lang: state.lang,
       soundEnabled: state.settings.soundEnabled,
@@ -406,6 +517,14 @@ const monitor = new MonitorEngine({
       notificationEnabled: state.settings.notificationEnabled,
       cooldownSec: state.settings.alertCooldownSec,
     });
+  },
+  onBackoffSaved({ skipped, dateKey }) {
+    if (skipped > 0 && dateKey) {
+      mediaArchive
+        .recordDailyTokens({ dateKey, savedDelta: skipped, requestDelta: 0 })
+        .then(() => refreshArchiveSummary())
+        .catch(() => {});
+    }
   },
   onError(err) {
     const code = err?.code || 'unknown';
@@ -637,8 +756,13 @@ function renderMetrics() {
   if (pEl) pEl.textContent = formatPercent(dec.metrics.pPerson);
   if (eEl) eEl.textContent = formatPercent(dec.metrics.pEating);
   if (iEl) iEl.textContent = `${dec.metrics.intensityScore.toFixed(2)} / 3`;
-  if (aEl) aEl.textContent = t(`act_${dec.metrics.activity}`);
-  if (resEl) resEl.textContent = dec.resolution === 'high' ? t('res_high') : t('res_low');
+  if (aEl) {
+    aEl.textContent =
+      dec.violationReason === 'caloric_drink'
+        ? t('act_caloric_drink')
+        : t(`act_${dec.metrics.activity}`);
+  }
+  if (resEl) resEl.textContent = formatTierLabel(dec.tier);
   if (latEl) latEl.textContent = `${dec.latencyMs}ms · ${t('unit_tok', { n: dec.tokens })}`;
 }
 
@@ -698,20 +822,33 @@ function setProgressBar(barId, wrapId, percent, value) {
   }
 }
 
+function defaultTierForMode(mode) {
+  if (mode === 'eco') return 'eco_video';
+  if (mode === 'high') return 'high_video';
+  if (mode === 'auto') return 'high_keyframe';
+  return 'max_keyframes';
+}
+
 function renderQuota() {
   const effectiveInterval = state.engineState.running
-    ? Math.max(state.settings.activeIntervalSec, state.engineState.currentIntervalSec || 6)
+    ? Math.max(4, state.engineState.currentIntervalSec || state.settings.activeIntervalSec)
     : state.settings.activeIntervalSec;
-  const snap = quotaManager.getSnapshot(effectiveInterval);
+  const snap = quotaManager.getSnapshot(effectiveInterval, {
+    surplusTurboEnabled: state.settings.surplusTurboEnabled,
+    rpdConservationEnabled: state.settings.rpdConservationEnabled,
+  });
   const numFmt = new Intl.NumberFormat(activeLocale());
 
   const rpdVal = $('quota-rpd-val');
   const tpmVal = $('quota-tpm-val');
   const rpmVal = $('quota-rpm-val');
   const savedVal = $('quota-saved-val');
+  const tierVal = $('quota-tier-val');
   const tokensVal = $('quota-tokens-val');
+  const modalityVal = $('quota-modality-val');
   const hoursVal = $('quota-hours-val');
   const ptDateVal = $('quota-pt-date');
+  const resetVal = $('quota-reset-val');
 
   if (rpdVal) rpdVal.textContent = `${numFmt.format(snap.rpdUsed)} / ${numFmt.format(snap.rpdLimit)}`;
   if (tpmVal) tpmVal.textContent = `${numFmt.format(snap.tpmUsed)} / ${numFmt.format(snap.tpmLimit)}`;
@@ -722,11 +859,364 @@ function renderQuota() {
   setProgressBar('quota-rpm-bar', 'quota-rpm-bar-wrap', snap.rpmPercent, snap.rpmUsed);
 
   if (savedVal) savedVal.textContent = numFmt.format(snap.savedByBackoff);
+  if (tierVal) {
+    const activeTier = state.lastDecision?.tier || defaultTierForMode(state.settings.resolutionMode);
+    tierVal.textContent = formatTierLabel(activeTier);
+  }
   if (tokensVal) tokensVal.textContent = numFmt.format(snap.dailyTokens);
+  if (modalityVal) {
+    modalityVal.textContent = `Text ${numFmt.format(snap.dailyTextTokens)} · Image ${numFmt.format(snap.dailyImageTokens)} · Audio ${numFmt.format(snap.dailyAudioTokens)}`;
+  }
   if (hoursVal) {
-    hoursVal.textContent = t('quota_remaining_hours', { hours: snap.remainingActiveHours.toFixed(1) });
+    hoursVal.textContent = t('quota_remaining_hours', {
+      rec: snap.recommendedIntervalSec,
+      proj: numFmt.format(snap.projectedEndOfDayRpd),
+    });
   }
   if (ptDateVal) ptDateVal.textContent = `PT ${snap.dateKey}`;
+  if (resetVal) {
+    const h = Math.floor(snap.secUntilReset / 3600);
+    const m = Math.floor((snap.secUntilReset % 3600) / 60);
+    resetVal.textContent = t('quota_reset_in', { h, m });
+  }
+}
+
+// -------------------- IndexedDB Video Player & Archive --------------------
+
+let playerLoadToken = 0;
+
+function revokePlayerObjectUrls() {
+  for (const url of state.playerObjectUrls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore
+    }
+  }
+  state.playerObjectUrls = [];
+}
+
+function closeClipPlayer() {
+  playerLoadToken += 1;
+  const video = $('archive-video-player');
+  if (video) {
+    try {
+      video.pause();
+    } catch {
+      // Ignore
+    }
+    video.removeAttribute('src');
+    video.load();
+  }
+  const strip = $('player-keyframes-strip');
+  if (strip) strip.replaceChildren();
+  revokePlayerObjectUrls();
+  state.activePlayerClipId = null;
+  state.activePlayerClipRecord = null;
+  const card = $('clip-player-card');
+  if (card) card.hidden = true;
+}
+
+function renderClipPlayerMeta(clip) {
+  const metaEl = $('player-meta');
+  if (!metaEl || !clip) return;
+  metaEl.replaceChildren();
+  const numFmt = new Intl.NumberFormat(activeLocale());
+  const tok = clip.tokens || { totalInput: clip.tokens || 0, text: 0, image: 0, audio: 0 };
+  const m = clip.metrics || {};
+
+  const rows = [
+    [formatTime(clip.timestamp), t(verdictBadgeMeta(clip.verdict).key)],
+    [t('metric_resolution'), formatTierLabel(clip.tier)],
+    [t('metric_latency'), `${clip.latencyMs || 0}ms · ${t('unit_tok', { n: numFmt.format(tok.totalInput || 0) })}`],
+    [
+      'Text / Image / Audio',
+      `${numFmt.format(tok.text || 0)} / ${numFmt.format(tok.image || 0)} / ${numFmt.format(tok.audio || 0)}`,
+    ],
+    [
+      `${t('metric_person')} / ${t('metric_eating')}`,
+      `${formatPercent(m.pPerson)} / ${formatPercent(m.pEating)} (${Number(m.intensityScore ?? m.intensity ?? 0).toFixed(2)}/3)`,
+    ],
+  ];
+
+  if (m.pFoodVisible != null || m.pChewing != null || m.pHandToMouth != null) {
+    rows.push([
+      'Food / Hand / Chew',
+      `${formatPercent(m.pFoodVisible)} / ${formatPercent(m.pHandToMouth)} / ${formatPercent(m.pChewing)}`,
+    ]);
+  }
+  if (m.pCaloricDrink != null) {
+    rows.push([t('act_caloric_drink'), formatPercent(m.pCaloricDrink)]);
+  }
+  if (clip.sizeBytes > 0) {
+    rows.push(['IndexedDB Blob', `${(clip.sizeBytes / 1024).toFixed(1)} KB (${clip.mimeType || 'video/webm'})`]);
+  }
+
+  for (const [label, val] of rows) {
+    const row = document.createElement('div');
+    row.className = 'player-meta-row';
+    const lEl = document.createElement('span');
+    lEl.className = 'player-meta-label';
+    lEl.textContent = label;
+    const vEl = document.createElement('span');
+    vEl.className = 'player-meta-val';
+    vEl.textContent = val;
+    row.append(lEl, vEl);
+    metaEl.appendChild(row);
+  }
+}
+
+async function openClipPlayer(clipId) {
+  if (!clipId) return;
+  const reqToken = ++playerLoadToken;
+  let clip = await mediaArchive.getClip(clipId);
+  if (reqToken !== playerLoadToken) return;
+
+  if (!clip) {
+    const fallback = state.logs.find((l) => l.id === clipId);
+    if (!fallback) return;
+    clip = {
+      id: fallback.id,
+      timestamp: fallback.timestamp,
+      verdict: fallback.verdict,
+      tier: fallback.tier,
+      latencyMs: fallback.latencyMs,
+      mimeType: 'video/webm',
+      sizeBytes: 0,
+      tokens: {
+        totalInput: fallback.tokens || 0,
+        text: fallback.textTokens || 0,
+        image: fallback.imageTokens || 0,
+        audio: fallback.audioTokens || 0,
+      },
+      metrics: {
+        pPerson: fallback.pPerson,
+        pEating: fallback.pEating,
+        intensityScore: fallback.intensity,
+      },
+      videoBlob: null,
+      keyframeBlobs: [],
+    };
+  }
+
+  revokePlayerObjectUrls();
+  state.activePlayerClipId = clip.id;
+  state.activePlayerClipRecord = clip;
+
+  const card = $('clip-player-card');
+  const video = $('archive-video-player');
+  const noVideoMsg = $('player-no-video-msg');
+  const dlBtn = $('btn-player-download');
+  const kfWrap = $('player-keyframes-wrap');
+  const kfStrip = $('player-keyframes-strip');
+
+  if (video && noVideoMsg) {
+    if (clip.videoBlob) {
+      const videoUrl = URL.createObjectURL(clip.videoBlob);
+      state.playerObjectUrls.push(videoUrl);
+      video.src = videoUrl;
+      video.hidden = false;
+      noVideoMsg.hidden = true;
+    } else {
+      try {
+        video.pause();
+      } catch {
+        // Ignore
+      }
+      video.removeAttribute('src');
+      video.load();
+      video.hidden = true;
+      noVideoMsg.hidden = false;
+    }
+  }
+
+  const hasDownloadable = Boolean(clip.videoBlob || (clip.keyframeBlobs && clip.keyframeBlobs.length > 0));
+  if (dlBtn) dlBtn.hidden = !hasDownloadable;
+
+  renderClipPlayerMeta(clip);
+
+  if (kfWrap && kfStrip) {
+    kfStrip.replaceChildren();
+    if (Array.isArray(clip.keyframeBlobs) && clip.keyframeBlobs.length > 0) {
+      clip.keyframeBlobs.forEach((blob, idx) => {
+        const url = URL.createObjectURL(blob);
+        state.playerObjectUrls.push(url);
+        const img = document.createElement('img');
+        img.src = url;
+        img.className = 'keyframe-thumb';
+        img.alt = `${t('player_keyframes_label')} #${idx + 1}`;
+        kfStrip.appendChild(img);
+      });
+      kfWrap.hidden = false;
+    } else {
+      kfWrap.hidden = true;
+    }
+  }
+
+  if (card) {
+    card.hidden = false;
+    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+}
+
+async function downloadClip(clipId) {
+  if (!clipId) return;
+  const clip = await mediaArchive.getClip(clipId);
+  if (!clip) return;
+  const targetBlob = clip.videoBlob || (clip.keyframeBlobs && clip.keyframeBlobs[0]) || null;
+  if (!targetBlob) return;
+
+  const mime = String(targetBlob.type || clip.mimeType || 'video/webm').toLowerCase();
+  const ext = mime.includes('mp4') ? 'mp4' : mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : 'webm';
+  const stamp = new Date(clip.timestamp || Date.now()).toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  const url = URL.createObjectURL(targetBlob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `danjiki-clip-${stamp}.${ext}`;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function refreshArchiveSummary() {
+  const data = await mediaArchive.listSummaries(80);
+  state.archiveClips = data.clips;
+  state.dailyTokenHistory = data.dailyHistory;
+  state.archiveStats = data.stats;
+
+  // Sync live media availability flags onto localStorage timeline entries after pruning/clear
+  const byId = new Map(data.clips.map((c) => [c.id, c]));
+  let logsChanged = false;
+  for (const log of state.logs) {
+    const match = byId.get(log.id);
+    if (match && (log.hasVideo !== match.hasVideo || log.keyframeCount !== match.keyframeCount)) {
+      log.hasVideo = match.hasVideo;
+      log.keyframeCount = match.keyframeCount;
+      logsChanged = true;
+    }
+  }
+  if (logsChanged) saveLogs(state.logs);
+
+  renderArchive();
+  renderLogs();
+}
+
+function renderArchive() {
+  const numFmt = new Intl.NumberFormat(activeLocale());
+  const summaryEl = $('archive-summary-text');
+  if (summaryEl) {
+    const mb = (state.archiveStats.totalMediaBytes / (1024 * 1024)).toFixed(1);
+    summaryEl.textContent = t('archive_summary', {
+      count: numFmt.format(state.archiveStats.savedVideoCount),
+      mb,
+      cap: state.settings.videoStorageCapMb || 150,
+      tokens: numFmt.format(state.archiveStats.lifetimeTokens),
+      reqs: numFmt.format(state.archiveStats.lifetimeRequests),
+    });
+  }
+
+  const clipsList = $('archive-clips-list');
+  if (clipsList) {
+    clipsList.replaceChildren();
+    if (state.archiveClips.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'log-empty';
+      p.textContent = t('archive_empty');
+      clipsList.appendChild(p);
+    } else {
+      for (const clip of state.archiveClips) {
+        const row = document.createElement('div');
+        row.className = 'log-row';
+
+        const main = document.createElement('div');
+        main.className = 'log-row-main';
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'log-time';
+        timeEl.textContent = `${clip.dateKey || ''} ${formatTime(clip.timestamp)}`.trim();
+
+        const badgeMeta = verdictBadgeMeta(clip.verdict);
+        const badge = document.createElement('span');
+        badge.className = badgeMeta.cls;
+        badge.textContent = t(badgeMeta.key);
+
+        const tok = clip.tokens || { totalInput: 0, text: 0, image: 0, audio: 0 };
+        const detail = document.createElement('span');
+        detail.textContent = `${formatTierLabel(clip.tier)} · ${numFmt.format(tok.totalInput || 0)} tok (T:${numFmt.format(tok.text || 0)} / I:${numFmt.format(tok.image || 0)} / A:${numFmt.format(tok.audio || 0)})`;
+
+        main.append(timeEl, badge, detail);
+
+        const right = document.createElement('div');
+        right.className = 'log-row-right';
+
+        if (clip.sizeBytes > 0) {
+          const sizeEl = document.createElement('span');
+          sizeEl.className = 'log-meta';
+          const kfNote = clip.keyframeCount > 0 ? ` +${clip.keyframeCount} img` : '';
+          sizeEl.textContent = `${(clip.sizeBytes / 1024).toFixed(0)} KB${kfNote}`;
+          right.appendChild(sizeEl);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'log-row-actions';
+
+        const playBtn = document.createElement('button');
+        playBtn.type = 'button';
+        playBtn.className = 'btn btn-secondary btn-sm';
+        playBtn.textContent = t('btn_play_clip');
+        playBtn.setAttribute('aria-label', `${t('btn_play_clip')} ${formatTime(clip.timestamp)}`);
+        playBtn.addEventListener('click', () => openClipPlayer(clip.id));
+        actions.appendChild(playBtn);
+
+        if (clip.hasVideo || clip.keyframeCount > 0) {
+          const dlBtn = document.createElement('button');
+          dlBtn.type = 'button';
+          dlBtn.className = 'btn btn-ghost btn-sm';
+          dlBtn.textContent = t('btn_download_clip');
+          dlBtn.setAttribute('aria-label', `${t('btn_download_clip')} ${formatTime(clip.timestamp)}`);
+          dlBtn.addEventListener('click', () => downloadClip(clip.id));
+          actions.appendChild(dlBtn);
+        }
+
+        right.appendChild(actions);
+        row.append(main, right);
+        clipsList.appendChild(row);
+      }
+    }
+  }
+
+  const tbody = $('archive-daily-tbody');
+  if (tbody) {
+    tbody.replaceChildren();
+    if (state.dailyTokenHistory.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.className = 'log-empty';
+      td.textContent = t('archive_empty');
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      for (const day of state.dailyTokenHistory) {
+        const tr = document.createElement('tr');
+        const cells = [
+          day.dateKey,
+          numFmt.format(day.requests || 0),
+          numFmt.format(day.totalTokens || 0),
+          `${numFmt.format(day.textTokens || 0)} / ${numFmt.format(day.imageTokens || 0)} / ${numFmt.format(day.audioTokens || 0)}`,
+          numFmt.format(day.savedByBackoff || 0),
+        ];
+        for (const text of cells) {
+          const td = document.createElement('td');
+          td.textContent = text;
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+    }
+  }
 }
 
 function verdictBadgeMeta(verdict) {
@@ -749,6 +1239,7 @@ function verdictBadgeMeta(verdict) {
 function renderLogs() {
   const logsPanel = $('panel-logs');
   const incPanel = $('panel-incidents');
+  const archiveById = new Map(state.archiveClips.map((c) => [c.id, c]));
 
   if (logsPanel) {
     logsPanel.replaceChildren();
@@ -779,12 +1270,31 @@ function renderLogs() {
 
         main.append(timeEl, badge, probs);
 
+        const right = document.createElement('div');
+        right.className = 'log-row-right';
+
         const meta = document.createElement('span');
         meta.className = 'log-meta';
-        const resLabel = entry.resolution === 'high' ? t('res_high') : t('res_low');
-        meta.textContent = `${resLabel} · ${t('unit_tok', { n: entry.tokens || 0 })} · ${entry.latencyMs || 0}ms · ${t('unit_sec', { n: entry.nextIntervalSec || 6 })}`;
+        const tierLabel = formatTierLabel(entry.tier);
+        meta.textContent = `${tierLabel} · ${t('unit_tok', { n: entry.tokens || 0 })} · ${entry.latencyMs || 0}ms · ${t('unit_sec', { n: entry.nextIntervalSec || 6 })}`;
+        right.appendChild(meta);
 
-        row.append(main, meta);
+        const archived = archiveById.get(entry.id);
+        const canInspect = Boolean(archived || entry.hasVideo || entry.keyframeCount > 0);
+        if (canInspect) {
+          const actions = document.createElement('div');
+          actions.className = 'log-row-actions';
+          const playBtn = document.createElement('button');
+          playBtn.type = 'button';
+          playBtn.className = 'btn btn-secondary btn-sm';
+          playBtn.textContent = t('btn_play_clip');
+          playBtn.setAttribute('aria-label', `${t('btn_play_clip')} ${formatTime(entry.timestamp)}`);
+          playBtn.addEventListener('click', () => openClipPlayer(entry.id));
+          actions.appendChild(playBtn);
+          right.appendChild(actions);
+        }
+
+        row.append(main, right);
         logsPanel.appendChild(row);
       }
     }
@@ -813,9 +1323,11 @@ function renderLogs() {
         badge.className = inc.revoked ? 'badge badge-neutral' : 'badge badge-danger';
         badge.textContent = inc.revoked
           ? t('incident_revoked')
-          : inc.reason === 'drinking'
-            ? t('act_drinking_beverage')
-            : t('act_eating_food');
+          : inc.reason === 'caloric_drink'
+            ? t('act_caloric_drink')
+            : inc.reason === 'drinking'
+              ? t('act_drinking_beverage')
+              : t('act_eating_food');
 
         const info = document.createElement('span');
         info.textContent = `${formatPercent(inc.prob)} · ${t('incident_streak', { n: inc.streak })}`;
@@ -823,13 +1335,30 @@ function renderLogs() {
         main.append(timeEl, badge, info);
         row.appendChild(main);
 
+        const actions = document.createElement('div');
+        actions.className = 'log-row-actions';
+
+        if (inc.clipId) {
+          const playBtn = document.createElement('button');
+          playBtn.type = 'button';
+          playBtn.className = 'btn btn-secondary btn-sm';
+          playBtn.textContent = t('btn_play_clip');
+          playBtn.setAttribute('aria-label', `${t('btn_play_clip')} ${formatTime(inc.timestamp)}`);
+          playBtn.addEventListener('click', () => openClipPlayer(inc.clipId));
+          actions.appendChild(playBtn);
+        }
+
         if (!inc.revoked) {
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'btn btn-secondary btn-sm';
           btn.textContent = t('incident_revoke_btn');
           btn.addEventListener('click', () => revokeIncident(inc.id));
-          row.appendChild(btn);
+          actions.appendChild(btn);
+        }
+
+        if (actions.childElementCount > 0) {
+          row.appendChild(actions);
         }
 
         incPanel.appendChild(row);
@@ -846,7 +1375,10 @@ function hydrateSettingsForm() {
   $('set-threshold').value = String(s.eatingThreshold);
   $('set-threshold-val').textContent = `${Math.round(s.eatingThreshold * 100)}%`;
   $('set-resolution').value = s.resolutionMode;
+  $('set-video-save').value = s.videoSaveMode;
+  $('set-video-cap').value = String(s.videoStorageCapMb);
   $('set-max-backoff').value = String(s.maxBackoffSec);
+  $('set-surplus-turbo').checked = s.surplusTurboEnabled;
   $('set-allow-liquids').checked = s.allowLiquids;
   $('set-motion-wake').checked = s.motionWakeEnabled;
   $('set-rpd-conserve').checked = s.rpdConservationEnabled;
@@ -879,22 +1411,35 @@ function updateSettings(patch) {
   state.settings = saveSettings({ ...state.settings, ...patch });
 }
 
+const LOG_TAB_ORDER = ['all', 'incidents', 'archive'];
+
 function selectLogTab(tabName, { focus = false } = {}) {
+  if (!LOG_TAB_ORDER.includes(tabName)) return;
   state.activeLogTab = tabName;
-  const isAll = tabName === 'all';
-  const tabAll = $('tab-all');
-  const tabInc = $('tab-incidents');
+  const tabMap = {
+    all: { tab: $('tab-all'), panel: $('panel-logs') },
+    incidents: { tab: $('tab-incidents'), panel: $('panel-incidents') },
+    archive: { tab: $('tab-archive'), panel: $('panel-archive') },
+  };
 
-  tabAll.setAttribute('aria-selected', String(isAll));
-  tabAll.tabIndex = isAll ? 0 : -1;
-  tabInc.setAttribute('aria-selected', String(!isAll));
-  tabInc.tabIndex = isAll ? -1 : 0;
+  for (const name of LOG_TAB_ORDER) {
+    const active = name === tabName;
+    const entry = tabMap[name];
+    if (entry.tab) {
+      entry.tab.setAttribute('aria-selected', String(active));
+      entry.tab.tabIndex = active ? 0 : -1;
+    }
+    if (entry.panel) {
+      entry.panel.hidden = !active;
+    }
+  }
 
-  $('panel-logs').hidden = !isAll;
-  $('panel-incidents').hidden = isAll;
+  if (tabName === 'archive') {
+    refreshArchiveSummary().catch(() => {});
+  }
 
-  if (focus) {
-    (isAll ? tabAll : tabInc).focus();
+  if (focus && tabMap[tabName]?.tab) {
+    tabMap[tabName].tab.focus();
   }
 }
 
@@ -970,13 +1515,31 @@ function bindEvents() {
       const res = await verifyApiKey(rawKey);
       if (myVerifyToken !== state.verifyToken) return; // Aborted by delete or newer submit
 
+      const bd = res.breakdown || { totalInputTokens: res.tokens || 0, textTokens: 0, imageTokens: 0, audioTokens: 0 };
       quotaManager.recordCall({
-        tokens: res.tokens,
+        tokens: bd.totalInputTokens,
+        textTokens: bd.textTokens,
+        imageTokens: bd.imageTokens,
+        audioTokens: bd.audioTokens,
+        tier: 'away_probe',
         resolution: 'low',
         isAwayOrSleeping: false,
         countAsAway: false,
         updateAverage: false,
       });
+      mediaArchive
+        .recordDailyTokens({
+          dateKey: getPacificDateKey(new Date()),
+          totalInput: bd.totalInputTokens,
+          text: bd.textTokens,
+          image: bd.imageTokens,
+          audio: bd.audioTokens,
+          tier: 'away_probe',
+          requestDelta: 1,
+        })
+        .then(() => refreshArchiveSummary())
+        .catch(() => {});
+
       state.apiKey = rawKey;
       state.persistKey = persist;
       saveApiKey(rawKey, persist);
@@ -1125,11 +1688,32 @@ function bindEvents() {
     $('set-threshold-val').textContent = `${Math.round(v * 100)}%`;
     updateSettings({ eatingThreshold: v });
   });
-  $('set-resolution').addEventListener('change', (e) => updateSettings({ resolutionMode: e.target.value }));
+  $('set-resolution').addEventListener('change', (e) => {
+    updateSettings({ resolutionMode: e.target.value });
+    renderQuota();
+  });
+  $('set-video-save').addEventListener('change', (e) => {
+    updateSettings({ videoSaveMode: e.target.value });
+  });
+  $('set-video-cap').addEventListener('change', (e) => {
+    const capMb = Number(e.target.value) || 150;
+    updateSettings({ videoStorageCapMb: capMb });
+    mediaArchive
+      .pruneToCap(capMb * 1024 * 1024)
+      .then(() => refreshArchiveSummary())
+      .catch(() => {});
+  });
   $('set-max-backoff').addEventListener('change', (e) => updateSettings({ maxBackoffSec: Number(e.target.value) }));
+  $('set-surplus-turbo').addEventListener('change', (e) => {
+    updateSettings({ surplusTurboEnabled: e.target.checked });
+    renderQuota();
+  });
   $('set-allow-liquids').addEventListener('change', (e) => updateSettings({ allowLiquids: e.target.checked }));
   $('set-motion-wake').addEventListener('change', (e) => updateSettings({ motionWakeEnabled: e.target.checked }));
-  $('set-rpd-conserve').addEventListener('change', (e) => updateSettings({ rpdConservationEnabled: e.target.checked }));
+  $('set-rpd-conserve').addEventListener('change', (e) => {
+    updateSettings({ rpdConservationEnabled: e.target.checked });
+    renderQuota();
+  });
   $('set-sound').addEventListener('change', (e) => updateSettings({ soundEnabled: e.target.checked }));
   $('set-voice').addEventListener('change', (e) => updateSettings({ voiceEnabled: e.target.checked }));
   $('set-notif').addEventListener('change', (e) => updateSettings({ notificationEnabled: e.target.checked }));
@@ -1141,38 +1725,65 @@ function bindEvents() {
   $('set-quiet-end').addEventListener('change', (e) => updateSettings({ quietEnd: e.target.value }));
   $('set-quiet-behavior').addEventListener('change', (e) => updateSettings({ quietBehavior: e.target.value }));
 
-  // Accessible WAI-ARIA Tabs (click + ArrowLeft/ArrowRight/Home/End)
-  const tabs = [$('tab-all'), $('tab-incidents')];
+  // Inline Clip Player Controls
+  $('btn-close-player').addEventListener('click', () => closeClipPlayer());
+  $('btn-player-download').addEventListener('click', () => {
+    if (state.activePlayerClipId) downloadClip(state.activePlayerClipId);
+  });
+
+  // Accessible 3-Tab WAI-ARIA Navigation (click + ArrowLeft/ArrowRight/Home/End)
+  const tabs = [$('tab-all'), $('tab-incidents'), $('tab-archive')];
   $('tab-all').addEventListener('click', () => selectLogTab('all'));
   $('tab-incidents').addEventListener('click', () => selectLogTab('incidents'));
+  $('tab-archive').addEventListener('click', () => selectLogTab('archive'));
   tabs.forEach((tabEl, idx) => {
     tabEl.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      if (e.key === 'ArrowRight') {
         e.preventDefault();
-        const nextIdx = (idx + 1) % tabs.length;
-        selectLogTab(nextIdx === 0 ? 'all' : 'incidents', { focus: true });
+        selectLogTab(LOG_TAB_ORDER[(idx + 1) % LOG_TAB_ORDER.length], { focus: true });
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        selectLogTab(LOG_TAB_ORDER[(idx + LOG_TAB_ORDER.length - 1) % LOG_TAB_ORDER.length], { focus: true });
       } else if (e.key === 'Home') {
         e.preventDefault();
-        selectLogTab('all', { focus: true });
+        selectLogTab(LOG_TAB_ORDER[0], { focus: true });
       } else if (e.key === 'End') {
         e.preventDefault();
-        selectLogTab('incidents', { focus: true });
+        selectLogTab(LOG_TAB_ORDER[LOG_TAB_ORDER.length - 1], { focus: true });
       }
     });
   });
 
-  $('btn-clear-logs').addEventListener('click', () => {
+  $('btn-clear-videos').addEventListener('click', async () => {
+    closeClipPlayer();
+    await mediaArchive.clearVideosOnly();
+    for (const log of state.logs) {
+      log.hasVideo = false;
+      log.keyframeCount = 0;
+    }
+    saveLogs(state.logs);
+    await refreshArchiveSummary();
+  });
+
+  $('btn-clear-logs').addEventListener('click', async () => {
+    closeClipPlayer();
     state.logs = [];
     state.incidents = [];
     saveLogs([]);
     saveIncidents([]);
-    renderLogs();
+    await mediaArchive.clearAll({ includeDailyTokens: false });
+    await refreshArchiveSummary();
   });
 
   $('btn-export-logs').addEventListener('click', () => {
     const payload = {
       exportedAt: new Date().toISOString(),
-      quota: quotaManager.getSnapshot(state.settings.activeIntervalSec),
+      quota: quotaManager.getSnapshot(state.settings.activeIntervalSec, {
+        surplusTurboEnabled: state.settings.surplusTurboEnabled,
+        rpdConservationEnabled: state.settings.rpdConservationEnabled,
+      }),
+      archiveStats: state.archiveStats,
+      dailyTokenHistory: state.dailyTokenHistory,
       session: state.session,
       incidents: state.incidents,
       logs: state.logs,
@@ -1229,9 +1840,10 @@ function bindEvents() {
   window.addEventListener('offline', syncOnline);
   syncOnline();
 
-  // Cleanly release camera, Wake Lock, and button state on pagehide (including bfcache)
+  // Cleanly release camera, Wake Lock, and Blob URLs on pagehide (including bfcache)
   window.addEventListener('pagehide', () => {
     stopGuarding();
+    closeClipPlayer();
   });
 }
 
@@ -1285,6 +1897,14 @@ function registerServiceWorker() {
   }
 }
 
+function scheduleIdle(fn) {
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(fn, { timeout: 600 });
+  } else {
+    setTimeout(fn, 120);
+  }
+}
+
 async function init() {
   const keyData = loadApiKey();
   state.apiKey = keyData.apiKey;
@@ -1310,18 +1930,17 @@ async function init() {
     updateNotificationButton();
     renderGuardStatus();
     renderTimer(true);
-    // Hydrate below-the-fold quota/logs when main thread is idle (zero mobile TBT impact)
-    const hydrateBelowFold = () => {
+    // Hydrate below-the-fold quota/logs/IndexedDB archive when main thread is idle (zero mobile TBT impact)
+    scheduleIdle(() => {
       renderQuota();
       renderLogs();
-    };
-    if (typeof requestIdleCallback === 'function') {
-      requestIdleCallback(hydrateBelowFold, { timeout: 600 });
-    } else {
-      setTimeout(hydrateBelowFold, 120);
-    }
+      refreshArchiveSummary().catch(() => {});
+    });
   } else {
     await applyLanguage(initialLang, { persist: false, skipStaticDom: false });
+    scheduleIdle(() => {
+      refreshArchiveSummary().catch(() => {});
+    });
   }
 
   startUiTicker();
