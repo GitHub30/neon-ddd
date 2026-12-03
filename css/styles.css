@@ -1096,6 +1096,8 @@ details[open] > summary .chevron {
 /* ---------- Quota Section ---------- */
 .section-block {
   margin-bottom: 24px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
 }
 
 .quota-bars {

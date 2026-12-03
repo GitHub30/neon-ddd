@@ -1080,11 +1080,16 @@ async function downloadClip(clipId) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-async function refreshArchiveSummary() {
+async function refreshArchiveSummary({ skipIfEmpty = false } = {}) {
   const data = await mediaArchive.listSummaries(80);
+  const hadData = state.archiveClips.length > 0 || state.dailyTokenHistory.length > 0;
   state.archiveClips = data.clips;
   state.dailyTokenHistory = data.dailyHistory;
   state.archiveStats = data.stats;
+
+  if (skipIfEmpty && !hadData && data.clips.length === 0 && data.dailyHistory.length === 0) {
+    return;
+  }
 
   // Sync live media availability flags onto localStorage timeline entries after pruning/clear
   const byId = new Map(data.clips.map((c) => [c.id, c]));
@@ -1933,13 +1938,15 @@ async function init() {
     // Hydrate below-the-fold quota/logs/IndexedDB archive when main thread is idle (zero mobile TBT impact)
     scheduleIdle(() => {
       renderQuota();
-      renderLogs();
-      refreshArchiveSummary().catch(() => {});
+      if (state.logs.length > 0 || state.incidents.length > 0) {
+        renderLogs();
+      }
+      refreshArchiveSummary({ skipIfEmpty: true }).catch(() => {});
     });
   } else {
     await applyLanguage(initialLang, { persist: false, skipStaticDom: false });
     scheduleIdle(() => {
-      refreshArchiveSummary().catch(() => {});
+      refreshArchiveSummary({ skipIfEmpty: true }).catch(() => {});
     });
   }
 
