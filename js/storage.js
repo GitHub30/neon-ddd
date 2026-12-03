@@ -34,7 +34,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   videoStorageCapMb: 150, // 50 | 150 | 500
   motionWakeEnabled: true,
   soundEnabled: true,
-  voiceEnabled: false,
+  voiceEnabled: true,
   notificationEnabled: true,
   alertCooldownSec: 30,
   quietHoursEnabled: false,

@@ -39,6 +39,7 @@ import {
   updateEatingStreak,
 } from '../js/monitorEngine.js';
 import { selectClipsToPrune } from '../js/mediaArchive.js';
+import { AlertSystem } from '../js/alertSystem.js';
 
 function makeValidApiResponse({
   profile = 'compact',
@@ -514,6 +515,68 @@ test('monitorEngine helpers: quiet hours, motion delta, and rising-edge streak d
 
   const s6 = updateEatingStreak(s3.nextStreak, true, 2, { nowMs: t0 + 37000, lastIncidentAt: t0 + 6000, cooldownMs: 30000 });
   assert.equal(s6.shouldAlert, true);
+});
+
+test('alertSystem: voiceEnabled defaults to true and SpeechSynthesis selects matching voice & stops cleanly', async () => {
+  assert.equal(DEFAULT_SETTINGS.voiceEnabled, true);
+  assert.equal(sanitizeSettings({}).voiceEnabled, true);
+  assert.equal(sanitizeSettings({ voiceEnabled: false }).voiceEnabled, false);
+
+  const spoken = [];
+  let cancelled = 0;
+  const origSynth = globalThis.speechSynthesis;
+  const origUtter = globalThis.SpeechSynthesisUtterance;
+
+  class MockUtterance {
+    constructor(text) {
+      this.text = text;
+      this.lang = '';
+      this.voice = null;
+      this.rate = 1;
+      this.pitch = 1;
+      this.volume = 1;
+    }
+  }
+
+  const jaVoice = { name: 'Kyoko', lang: 'ja-JP', localService: true };
+  const enVoice = { name: 'Samantha', lang: 'en-US', localService: true };
+  globalThis.SpeechSynthesisUtterance = MockUtterance;
+  globalThis.speechSynthesis = {
+    speaking: false,
+    pending: false,
+    paused: false,
+    getVoices: () => [enVoice, jaVoice],
+    speak: (u) => spoken.push(u),
+    cancel: () => {
+      cancelled += 1;
+    },
+    resume: () => {},
+  };
+
+  try {
+    const alerts = new AlertSystem();
+    const res = await alerts.triggerEatingAlert({
+      title: 'Alert',
+      body: 'Eating detected',
+      voiceText: '断食道場からの警告です。',
+      lang: 'ja',
+      soundEnabled: false,
+      notificationEnabled: false,
+      force: true,
+    });
+    assert.equal(res.fired, true);
+    assert.equal(spoken.length, 1);
+    assert.equal(spoken[0].lang, 'ja-JP');
+    assert.equal(spoken[0].voice, jaVoice);
+
+    alerts.stopSpeaking();
+    assert.equal(cancelled, 1);
+  } finally {
+    if (origSynth === undefined) delete globalThis.speechSynthesis;
+    else globalThis.speechSynthesis = origSynth;
+    if (origUtter === undefined) delete globalThis.SpeechSynthesisUtterance;
+    else globalThis.SpeechSynthesisUtterance = origUtter;
+  }
 });
 
 test('live smoke test: verifyApiKey succeeds and returns modality breakdown when GEMINI_API_KEY_FOR_TEST is set', async (t) => {

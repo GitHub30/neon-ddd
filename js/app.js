@@ -615,6 +615,9 @@ async function startGuarding() {
   if (startBtn) startBtn.disabled = true;
 
   alertSystem.unlockAudio().catch(() => {});
+  if (state.settings.voiceEnabled) {
+    alertSystem.unlockSpeech(state.lang);
+  }
 
   try {
     const camRes = await monitor.startCamera($('camera-video'), state.settings.preferredCameraId);
@@ -664,6 +667,7 @@ async function startGuarding() {
 function stopGuarding() {
   monitor.stop();
   monitor.stopCamera();
+  alertSystem.stopSpeaking();
   syncGuardButtons(false);
   const fill = $('clip-progress-fill');
   if (fill) fill.style.width = '0%';
@@ -1617,9 +1621,13 @@ function bindEvents() {
     });
   });
 
-  $('btn-ack-alert').addEventListener('click', () => hideEatingBanner());
+  $('btn-ack-alert').addEventListener('click', () => {
+    alertSystem.stopSpeaking();
+    hideEatingBanner();
+  });
 
   $('btn-false-positive').addEventListener('click', () => {
+    alertSystem.stopSpeaking();
     if (state.activeBanner && !state.activeBanner.isDemo && state.activeBanner.incident?.id) {
       revokeIncident(state.activeBanner.incident.id);
     }
@@ -1732,7 +1740,11 @@ function bindEvents() {
     renderQuota();
   });
   $('set-sound').addEventListener('change', (e) => updateSettings({ soundEnabled: e.target.checked }));
-  $('set-voice').addEventListener('change', (e) => updateSettings({ voiceEnabled: e.target.checked }));
+  $('set-voice').addEventListener('change', (e) => {
+    const enabled = e.target.checked;
+    updateSettings({ voiceEnabled: enabled });
+    if (!enabled) alertSystem.stopSpeaking();
+  });
   $('set-notif').addEventListener('change', (e) => updateSettings({ notificationEnabled: e.target.checked }));
   $('set-quiet-enabled').addEventListener('change', (e) => {
     $('quiet-hours-panel').hidden = !e.target.checked;

@@ -18,6 +18,8 @@ export class AlertSystem {
   constructor() {
     this.audioCtx = null;
     this.lastAlertTs = 0;
+    this._activeUtterance = null;
+    this._pendingSpeakTimer = null;
   }
 
   /**
@@ -36,6 +38,68 @@ export class AlertSystem {
       return this.audioCtx;
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * Primes SpeechSynthesis voices and unlocks iOS/Safari speech synthesis on an explicit user gesture.
+   */
+  unlockSpeech(lang = 'ja') {
+    try {
+      if (!('speechSynthesis' in globalThis) || typeof globalThis.SpeechSynthesisUtterance !== 'function') {
+        return;
+      }
+      const synth = globalThis.speechSynthesis;
+      if (typeof synth.getVoices === 'function') {
+        synth.getVoices();
+      }
+      if (!synth.speaking && !synth.pending) {
+        const primer = new globalThis.SpeechSynthesisUtterance('');
+        primer.lang = SPEECH_LANG_MAP[lang] || 'ja-JP';
+        primer.volume = 0;
+        synth.speak(primer);
+      }
+    } catch {
+      // Ignore speech unlock errors
+    }
+  }
+
+  /**
+   * Selects the best matching system voice for the active display language.
+   */
+  selectVoice(lang = 'ja') {
+    try {
+      const synth = globalThis.speechSynthesis;
+      if (!synth || typeof synth.getVoices !== 'function') return null;
+      const voices = synth.getVoices();
+      if (!Array.isArray(voices) || voices.length === 0) return null;
+
+      const target = (SPEECH_LANG_MAP[lang] || 'ja-JP').toLowerCase();
+      const prefix = target.split('-')[0];
+      const exactLocal = voices.find((v) => v.lang?.toLowerCase() === target && v.localService);
+      if (exactLocal) return exactLocal;
+      const exactAny = voices.find((v) => v.lang?.toLowerCase() === target);
+      if (exactAny) return exactAny;
+      const prefixLocal = voices.find((v) => v.lang?.toLowerCase().startsWith(prefix) && v.localService);
+      if (prefixLocal) return prefixLocal;
+      return voices.find((v) => v.lang?.toLowerCase().startsWith(prefix)) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  stopSpeaking() {
+    if (this._pendingSpeakTimer) {
+      clearTimeout(this._pendingSpeakTimer);
+      this._pendingSpeakTimer = null;
+    }
+    this._activeUtterance = null;
+    try {
+      if ('speechSynthesis' in globalThis && typeof globalThis.speechSynthesis?.cancel === 'function') {
+        globalThis.speechSynthesis.cancel();
+      }
+    } catch {
+      // Ignore
     }
   }
 
@@ -88,16 +152,58 @@ export class AlertSystem {
 
   speak(text, lang = 'ja') {
     try {
-      if (!('speechSynthesis' in globalThis) || !text) return;
+      if (
+        !('speechSynthesis' in globalThis) ||
+        typeof globalThis.SpeechSynthesisUtterance !== 'function' ||
+        !text
+      ) {
+        return false;
+      }
       const synth = globalThis.speechSynthesis;
-      synth.cancel();
-      const utter = new SpeechSynthesisUtterance(text);
-      utter.lang = SPEECH_LANG_MAP[lang] || 'ja-JP';
+      if (this._pendingSpeakTimer) {
+        clearTimeout(this._pendingSpeakTimer);
+        this._pendingSpeakTimer = null;
+      }
+
+      const utter = new globalThis.SpeechSynthesisUtterance(text);
+      const targetLang = SPEECH_LANG_MAP[lang] || 'ja-JP';
+      utter.lang = targetLang;
+      const matchedVoice = this.selectVoice(lang);
+      if (matchedVoice) {
+        utter.voice = matchedVoice;
+      }
       utter.rate = 1.0;
-      utter.volume = 0.9;
-      synth.speak(utter);
+      utter.pitch = 1.0;
+      utter.volume = 0.95;
+
+      // Retain reference until end/error to prevent premature Chromium GC truncation
+      this._activeUtterance = utter;
+      const releaseRef = () => {
+        if (this._activeUtterance === utter) this._activeUtterance = null;
+      };
+      utter.onend = releaseRef;
+      utter.onerror = releaseRef;
+
+      const dispatch = () => {
+        if (synth.paused && typeof synth.resume === 'function') {
+          synth.resume();
+        }
+        synth.speak(utter);
+      };
+
+      // Avoid Chromium's cancel()+speak() race when actively speaking, while staying synchronous when idle for Safari gesture activation
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        this._pendingSpeakTimer = setTimeout(() => {
+          this._pendingSpeakTimer = null;
+          dispatch();
+        }, 60);
+      } else {
+        dispatch();
+      }
+      return true;
     } catch {
-      // Ignore speech synthesis errors
+      return false;
     }
   }
 
@@ -166,7 +272,7 @@ export class AlertSystem {
     voiceText,
     lang = 'ja',
     soundEnabled = true,
-    voiceEnabled = false,
+    voiceEnabled = true,
     notificationEnabled = true,
     cooldownSec = 30,
     force = false,
@@ -180,9 +286,12 @@ export class AlertSystem {
       this.lastAlertTs = now;
     }
 
-    if (soundEnabled) await this.playDojoBell();
+    // Trigger both AudioContext unlock and SpeechSynthesis synchronously before awaiting so Safari/iOS keeps user activation
+    const bellPromise = soundEnabled ? this.playDojoBell() : null;
     if (voiceEnabled && voiceText) this.speak(voiceText, lang);
     this.vibrate();
+
+    if (bellPromise) await bellPromise;
 
     let notified = false;
     if (notificationEnabled) {
