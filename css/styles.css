@@ -46,7 +46,7 @@
   --radius-pill: 999px;
 
   --font-sans: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans CJK JP", "PingFang SC", "Apple SD Gothic Neo", sans-serif;
-  --font-serif: "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif CJK JP", Georgia, serif;
+  --font-serif: var(--font-sans);
   --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
 }
 
@@ -704,9 +704,8 @@ main {
   border-radius: var(--radius-pill);
   font-size: 0.82rem;
   font-weight: 700;
-  background: rgba(16, 18, 16, 0.82);
+  background: rgba(16, 18, 16, 0.88);
   color: #f2f0e8;
-  backdrop-filter: blur(8px);
 }
 
 .status-pill.state-fasting,
